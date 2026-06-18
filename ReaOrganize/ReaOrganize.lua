@@ -1,17 +1,20 @@
 -- @description ReaOrganize
 -- @author vazupReaperScripts
--- @version 2.90
+-- @version 3.27
 -- @changelog
---   * Track Panel Layout and Selection Overhaul
---   * New Options Group State and Pin
---   * Added SC Feature
---   * Set/Clr all redesign to select individual sends
---   * Bugfixes
+--   * Busses and Global Sends in track panel
+--   * Dynamic positioning in track panel
+--   * UI improvements
+--   * Design improvements
+--   * Track panel navigation improvements
+--   * Signal flow tree connectors added
+--   * Set/Clr all overhaul
+--   * Track panel selection overhaul
 -- @repository https://github.com/duplobaustein/vazupReaperScripts
 -- @links
 --   GitHub https://github.com/duplobaustein/vazupReaperScripts
 -- @about
---   # ReaOrganize v2.90
+--   # ReaOrganize v3.27
 --   ReaOrganize is a session organizer for REAPER. It lets you design your session's structure, defining groups, track send routing, FX chains, panning and colors — and then executes everything in one click via the RUN button. The core idea is that ReaOrganize works as a blueprint layer on top of your REAPER session. You define how your session should be structured in the script, and RUN builds it.
 --
 --   Basic Workflow
@@ -27,6 +30,16 @@
 --   Lookup the provided manual pdf.
 --
 --   ## Changelog
+--   ### v3.27
+--   * Busses and Global Sends in track panel
+--   * Dynamic positioning in track panel
+--   * UI improvements
+--   * Design improvements
+--   * Track panel navigation improvements
+--   * Signal flow tree connectors added
+--   * Set/Clr all overhaul
+--   * Track panel selection overhaul
+--
 --   ### v2.90
 --   * Track Panel Layout and Selection Overhaul
 --   * New Options Group State and Pin
@@ -63,7 +76,7 @@ if not r.ImGui_CreateContext then
 end
 
 -- ── Version ───────────────────────────────────────────────────────────────────
-local VERSION = "v2.90"
+local VERSION = "v3.27"
 
 -- ── Constants ─────────────────────────────────────────────────────────────────
 local MAX_GROUPS   = 100
@@ -163,6 +176,7 @@ local groups      = {}   -- { name, color_packed, sends[] }  sends = array of {t
 local buses       = {}   -- { name, color_packed, sends[], pan_str, folder_template, routes_to }
 local rename_bus_buf  = {}
 local bus_selected    = {}  -- b -> true/false
+local sel_popup_open  = false  -- true while the select-all category popup is open
 
 local rename_track_buf  = {}  -- per-track rename buffer
 local rename_group_buf  = {}  -- per-group rename buffer
@@ -180,7 +194,6 @@ local last_clicked_group   = nil  -- for shift-click range select
 local picker_multi_group_apply = false  -- ctrl+click FX: apply to all selected groups
 
 -- resizable track table height (user can drag the splitter)
-local track_table_h = 340
 
 -- tab-to-next-row: track which input field should be focused next frame
 local focused_track_send      = nil   -- {g, s} used for drawing (previous frame)
@@ -223,7 +236,6 @@ local mouse_down_mod_shift = false
 local preset_store_pending = {}  -- [p] = true when store confirmed, awaiting execution
 
 -- ── FX apply-to-selected toggle ────────────────────────────────────────────
-local fx_apply_to_selected = false
 
 -- ── Master track row ────────────────────────────────────────────────────────
 local master_name         = ""
@@ -243,6 +255,7 @@ local opt_global_bus_route   = -1  -- which bus for "to_bus" (-b index)
 local opt_global_group_name  = "Global Sends"
 local opt_global_group_color = pack_color(80,80,120)
 local opt_global_group_route = 0   -- 0=master, -b=bus b
+local opt_global_group_pan   = "C" -- pan for the global send folder track
 local bus_color_packed      = pack_color(80, 80, 80)  -- default bus folder color
 local bus_use_panel_color   = false  -- use panel color for buses
 local opt_bus_pos             = "top"  -- "top", "bottom", "bottom_reversed"
@@ -306,8 +319,16 @@ local function make_snapshot()
   end
   for b=1,NUM_BUSES do
     local bus=buses[b]; local sbs={}
-    for s=1,#(bus.sends or {}) do local sl=bus.sends[s]; sbs[s]={name=sl.name,template=sl.template,color_packed=sl.color_packed,pre_fader=sl.pre_fader or false} end
-    snap.buses[b]={name=bus.name,color_packed=bus.color_packed,folder_template=bus.folder_template,sends=sbs,routes_to=bus.routes_to or 0,pan_str=bus.pan_str or "C"}
+    for s=1,#(bus.sends or {}) do
+      local sl=bus.sends[s]
+      local sfs={}; for k,v in pairs(sl.folder_sends or {}) do sfs[k]=v end
+      sbs[s]={name=sl.name,template=sl.template,color_packed=sl.color_packed,pre_fader=sl.pre_fader or false,folder_sends=sfs}
+    end
+    local b_sc={}; for k2,v2 in ipairs(bus.sc_dests or {}) do
+      if type(v2)=="table" then b_sc[k2]={key=v2.key,vol=v2.vol,pan=v2.pan,mute=v2.mute,phase=v2.phase,mono=v2.mono}
+      else b_sc[k2]=v2 end end
+    local b_fs={}; for k,v in pairs(bus.folder_sends or {}) do b_fs[k]=v end
+    snap.buses[b]={name=bus.name,color_packed=bus.color_packed,folder_template=bus.folder_template,sends=sbs,routes_to=bus.routes_to or 0,pan_str=bus.pan_str or "C",sc_dests=b_sc,folder_sends=b_fs}
   end
   for i, t in ipairs(tracks) do
     local snap_tsends = {}
@@ -336,7 +357,11 @@ local function make_snapshot()
   end
   for s = 1, #global_sends do
     local gs = global_sends[s]
-    snap.global_sends[s] = { name = gs.name, template = gs.template, color_packed = gs.color_packed, pre_fader = gs.pre_fader or false }
+    local gsfs = {}; for k,v in pairs(gs.folder_sends or {}) do gsfs[k]=v end
+    local gs_sc={}; for k2,v2 in ipairs(gs.sc_dests or {}) do
+      if type(v2)=="table" then gs_sc[k2]={key=v2.key,vol=v2.vol,pan=v2.pan,mute=v2.mute,phase=v2.phase,mono=v2.mono}
+      else gs_sc[k2]=v2 end end
+    snap.global_sends[s] = { name = gs.name, template = gs.template, color_packed = gs.color_packed, pre_fader = gs.pre_fader or false, folder_sends = gsfs, sc_dests = gs_sc, pan_str = gs.pan_str or "C" }
   end
   snap.opt_fx_folder          = opt_fx_folder
   snap.opt_sends_at_bottom    = opt_sends_at_bottom
@@ -369,15 +394,15 @@ end
 
 local display_rows       = {}   -- rebuilt when group assignments change
 local display_rows_dirty    = true -- force rebuild on first draw
-local grp_sends_route_w     = 90   -- shared route dropdown width (set by Grp Sends Pos row)
 local pending_depth_adjust  = nil  -- {row_i, idx} set after a drop to offer depth nudge
 local pending_sc_popup      = nil  -- {is_group=bool, idx=int} SC destination popup
 local sc_search_buf         = ""   -- search filter text in SC popup
 local active_sc_cache       = {}   -- module-level cache of active send cols (for modal)
 local sa_track              = {}   -- [send_key]=bool, per-send Tracks filter (default true)
 local sa_group              = {}   -- [send_key]=bool, per-send Groups filter (default true)
+local sa_bus                = {}   -- [send_key]=bool, per-send Busses filter (default truee)
 local drag_ctrl_held        = false -- true if Ctrl was held when drag started
-local nav_focus_req         = nil   -- {row_i=N, col=N} cell to SetKeyboardFocusHere this frame
+local nav_state              = {}    -- .current {row_i,col}, .next, .focus_req
 
 local function restore_snapshot(snap)
   NUM_GROUPS = snap.NUM_GROUPS
@@ -388,8 +413,13 @@ local function restore_snapshot(snap)
     for b=1,NUM_BUSES do
       local sb=snap.buses[b]; if not sb then break end
       local rs={}
-      for s,sl in ipairs(sb.sends or {}) do rs[s]={name=sl.name or "",template=sl.template,color_packed=sl.color_packed or opt_send_color_packed,pre_fader=sl.pre_fader or false} end
-      buses[b]={name=sb.name,color_packed=sb.color_packed,folder_template=sb.folder_template,sends=rs,routes_to=sb.routes_to or 0,pan_str=sb.pan_str or "C"}
+      for s,sl in ipairs(sb.sends or {}) do
+        local rfs={}; for k,v in pairs(sl.folder_sends or {}) do rfs[k]=v end
+        rs[s]={name=sl.name or "",template=sl.template,color_packed=sl.color_packed or opt_send_color_packed,pre_fader=sl.pre_fader or false,folder_sends=rfs}
+      end
+      local bsc2={}; for k2,v2 in ipairs(sb.sc_dests or {}) do bsc2[k2]=v2 end
+      local bfs2={}; for k,v in pairs(sb.folder_sends or {}) do bfs2[k]=v end
+      buses[b]={name=sb.name,color_packed=sb.color_packed,folder_template=sb.folder_template,sends=rs,routes_to=sb.routes_to or 0,pan_str=sb.pan_str or "C",sc_dests=bsc2,folder_sends=bfs2}
       rename_bus_buf[b]=sb.name
     end
   end
@@ -440,7 +470,9 @@ local function restore_snapshot(snap)
   global_sends = {}
   for s = 1, #(snap.global_sends or {}) do
     local gs = snap.global_sends[s]
-    global_sends[s] = { name = gs.name, template = gs.template, color_packed = gs.color_packed, pre_fader = gs.pre_fader or false }
+    local gsfs={}; for k,v in pairs(gs.folder_sends or {}) do gsfs[k]=v end
+    local gssc2={}; for k2,v2 in ipairs(gs.sc_dests or {}) do gssc2[k2]=v2 end
+    global_sends[s] = { name = gs.name, template = gs.template, color_packed = gs.color_packed, pre_fader = gs.pre_fader or false, folder_sends = gsfs, sc_dests = gssc2, pan_str = gs.pan_str or "C" }
   end
   group_load_version = group_load_version + 1
   if snap.master_name        ~= nil then master_name        = snap.master_name        end
@@ -813,6 +845,8 @@ local function apply_picker_result(name)
 end
 
 local focused_track_send_next = nil   -- {g, s} set this frame, applied next frame
+
+
 
 -- ── Parent track color settings ───────────────────────────────────────────────
 local parent_color_packed    = pack_color(180, 40, 40)  -- default red
@@ -2243,6 +2277,87 @@ local function run()
     end
   end
 
+  -- ── folder_sends: buses → bus-send and global-send tracks ────────────────────
+  do
+    local function fs_resolve(skey)
+      local sb2, ss3 = skey:match("^b:(%d+):(%d+)$")
+      if sb2 then
+        local b2, s3 = tonumber(sb2), tonumber(ss3)
+        if send_track_guids_by_bus[b2] and send_track_guids_by_bus[b2][s3] then
+          local _, st = find_track_by_guid(send_track_guids_by_bus[b2][s3]); return st
+        end
+      end
+      local gsi = skey:match("^gs:(%d+)$")
+      if gsi then
+        local gi = tonumber(gsi)
+        if global_send_guids[gi] then
+          local _, st = find_track_by_guid(global_send_guids[gi]); return st
+        end
+      end
+      return nil
+    end
+    local function apply_folder_sends(ftr, fs_table)
+      if not ftr or not fs_table then return end
+      for skey, db_str in pairs(fs_table) do
+        if db_str and db_str ~= "" then
+          local vol = parse_db(db_str)
+          if vol then
+            local send_tr = fs_resolve(skey)
+            if send_tr then
+              local sidx = r.CreateTrackSend(ftr, send_tr)
+              r.SetTrackSendInfo_Value(ftr, 0, sidx, "D_VOL", vol)
+              r.SetTrackSendInfo_Value(ftr, 0, sidx, "I_SENDMODE", 0)
+            end
+          end
+        end
+      end
+    end
+    -- Bus tracks → other bus sends and global sends
+    for b = 1, NUM_BUSES do
+      if buses[b].folder_sends and bus_track_guids[b] then
+        local _, btr = find_track_by_guid(bus_track_guids[b])
+        apply_folder_sends(btr, buses[b].folder_sends)
+      end
+    end
+    -- Bus send tracks → other bus sends and global sends
+    for b = 1, NUM_BUSES do
+      for s = 1, #(buses[b].sends or {}) do
+        local bsnd = buses[b].sends[s]
+        if bsnd and bsnd.folder_sends and send_track_guids_by_bus[b] and send_track_guids_by_bus[b][s] then
+          local _, bstr = find_track_by_guid(send_track_guids_by_bus[b][s])
+          apply_folder_sends(bstr, bsnd.folder_sends)
+        end
+      end
+    end
+    -- Global send tracks → other global sends
+    for gs = 1, #global_sends do
+      if global_sends[gs].folder_sends and global_send_guids[gs] then
+        local _, gsstr = find_track_by_guid(global_send_guids[gs])
+        if gsstr then
+          for skey, db_str in pairs(global_sends[gs].folder_sends) do
+            if db_str and db_str ~= "" then
+              local vol = parse_db(db_str)
+              if vol then
+                local gsi2 = skey:match("^gs:(%d+)$")
+                if gsi2 then
+                  local gi2 = tonumber(gsi2)
+                  if global_send_guids[gi2] then
+                    local _, st = find_track_by_guid(global_send_guids[gi2])
+                    if st then
+                      local sidx = r.CreateTrackSend(gsstr, st)
+                      r.SetTrackSendInfo_Value(gsstr, 0, sidx, "D_VOL", vol)
+                      r.SetTrackSendInfo_Value(gsstr, 0, sidx, "I_SENDMODE", 0)
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
 
   -- ── Trim Lanes: busses ───────────────────────────────────────────────────────
   if opt_trim_mode ~= "none" and (opt_trim_buses or opt_trim_bsends) then
@@ -2940,6 +3055,57 @@ end
 -- Build active_send_cols: list of all {g, s} pairs across all groups with sends
 -- Used to determine dynamic track panel send columns
 
+-- Build the ordered list of bus rows, nested by bus-to-bus routing
+-- (buses[b].routes_to), in the order they'll appear given opt_bus_pos.
+-- "top": root buses 1..N (ascending). "bottom"/"bottom_reversed": root buses
+-- in ascending order for "bottom", descending for "bottom_reversed". In all
+-- cases, each bus's children (buses routing to it) follow immediately,
+-- ascending by index, recursively — same sibling-sort pattern as groups.
+local function build_bus_rows()
+  if NUM_BUSES < 1 then return {} end
+  local rows = {}
+  local visited = {}
+  local function add_bus_and_children(b, depth)
+    if visited[b] or not buses[b] then return end
+    visited[b] = true  -- mark early to prevent cycles
+    local children = {}
+    for bb = 1, NUM_BUSES do
+      if bb ~= b and buses[bb] and (buses[bb].routes_to or 0) == b then
+        children[#children+1] = bb
+      end
+    end
+    if opt_bus_pos == "bottom_reversed" then
+      table.sort(children, function(a,bx) return a > bx end)
+      -- Reversed: emit children (subtrees) first, then bus sends, then parent bus
+      for _, cb in ipairs(children) do add_bus_and_children(cb, depth+1) end
+      for s = 1, #(buses[b].sends or {}) do
+        rows[#rows+1] = { type="bussend", b=b, s=s, depth=depth+1 }
+      end
+      rows[#rows+1] = { type="bus", b=b, depth=depth }
+    else
+      -- Normal: parent bus first, then bus sends, then children
+      rows[#rows+1] = { type="bus", b=b, depth=depth }
+      for s = 1, #(buses[b].sends or {}) do
+        rows[#rows+1] = { type="bussend", b=b, s=s, depth=depth+1 }
+      end
+      table.sort(children)
+      for _, cb in ipairs(children) do add_bus_and_children(cb, depth+1) end
+    end
+  end
+  local roots = {}
+  for b = 1, NUM_BUSES do
+    local rt = buses[b] and (buses[b].routes_to or 0) or 0
+    if rt <= 0 or rt > NUM_BUSES then roots[#roots+1] = b end
+  end
+  if opt_bus_pos == "bottom_reversed" then
+    table.sort(roots, function(a,b) return a > b end)
+  else
+    table.sort(roots)
+  end
+  for _, b in ipairs(roots) do add_bus_and_children(b, 0) end
+  return rows
+end
+
 local function build_display_rows()
   display_rows = {}
   local visited = {}
@@ -3003,6 +3169,39 @@ local function build_display_rows()
     if t.group == NO_GROUP then
       display_rows[#display_rows+1] = { type="track", idx=i, depth=0 }
     end
+  end
+
+  -- Global send rows: one per global send.
+  -- If opt_global_routing=="add_group", a synthetic group header row is prepended.
+  local gs_rows = {}
+  local gs_depth = 0
+  if opt_global_routing == "add_group" and #global_sends > 0 then
+    gs_rows[#gs_rows+1] = { type="globalgroup", depth=0 }
+    gs_depth = 1
+  end
+  for gs = 1, #global_sends do
+    gs_rows[#gs_rows+1] = { type="globalsend", gs=gs, depth=gs_depth }
+  end
+
+  -- Helper: insert a block of rows before the first depth-0 unassigned track
+  local function insert_before_unassigned(block)
+    local pos = #display_rows + 1
+    for ri, drow in ipairs(display_rows) do
+      if drow.type == "track" and (drow.depth or 0) == 0 then pos = ri; break end
+    end
+    for k = #block, 1, -1 do table.insert(display_rows, pos, block[k]) end
+  end
+
+  local bus_rows = build_bus_rows()
+  if opt_bus_pos == "top" then
+    -- Top: buses at the very front, global sends at the very end
+    for k = #bus_rows, 1, -1 do table.insert(display_rows, 1, bus_rows[k]) end
+    for _, gr in ipairs(gs_rows) do display_rows[#display_rows+1] = gr end
+  else
+    -- Bottom/bottom_reversed: global sends then buses, both at the absolute end
+    -- (after all groups and tracks, including unassigned ones)
+    for _, gr in ipairs(gs_rows) do display_rows[#display_rows+1] = gr end
+    for _, brow in ipairs(bus_rows) do display_rows[#display_rows+1] = brow end
   end
 end
 
@@ -3068,6 +3267,129 @@ local function last_row_of_group(g)
   return last
 end
 
+-- Ensure group gg (and its full ancestor chain) has a header row in
+-- display_rows, inserting it in sorted sibling order under its routed-to
+-- parent (or as a root group if routed to master/bus). Module-level so it
+-- can be reused by both assign_track_to_group and relocate_group_subtree.
+local function ensure_group(gg)
+  if not gg or not groups[gg] then return end  -- guard invalid index
+  for _, row in ipairs(display_rows) do
+    if row.type == "group" and row.g == gg then return end
+  end
+  -- Not present — ensure parent first, then insert this group
+  local pg = groups[gg] and (groups[gg].routes_to or 0) or 0
+  if pg > 0 and pg <= NUM_GROUPS then
+    ensure_group(pg)
+    local pg_depth = 0
+    local pg_header_pos = nil
+    for i2, row in ipairs(display_rows) do
+      if row.type == "group" and row.g == pg then
+        pg_depth = row.depth
+        pg_header_pos = i2
+        break
+      end
+    end
+    -- Insert gg in sorted order among siblings (children of pg)
+    local ins = (last_row_of_group(pg) or (pg_header_pos or 0)) + 1
+    if pg_header_pos then
+      for i2 = pg_header_pos + 1, #display_rows do
+        local r2 = display_rows[i2]
+        if (r2.depth or 0) <= pg_depth then break end  -- left parent subtree
+        if r2.type == "group" and r2.depth == pg_depth + 1 and r2.g > gg then
+          ins = i2; break  -- insert before this higher-indexed sibling
+        end
+      end
+    end
+    table.insert(display_rows, ins, { type="group", g=gg, depth=pg_depth+1 })
+  else
+    -- Root group: insert in sorted order among root groups,
+    -- before unassigned tracks and before root groups with higher index
+    local insert_pos = #display_rows + 1
+    for i2, row in ipairs(display_rows) do
+      if row.type == "group" and row.depth == 0 and row.g > gg then
+        insert_pos = i2; break  -- insert before higher-indexed root group
+      elseif row.type == "track" and row.depth == 0 then
+        insert_pos = i2; break  -- insert before unassigned tracks
+      end
+    end
+    table.insert(display_rows, insert_pos, { type="group", g=gg, depth=0 })
+  end
+end
+
+-- After groups[g].routes_to changes (e.g. via the group panel routing
+-- dropdown), move group g's header + its whole subtree (tracks and nested
+-- subgroups) to the correct position in display_rows for the new parent,
+-- adjusting depths of every row in the subtree accordingly.
+local function relocate_group_subtree(g)
+  local start_i = nil
+  for i, row in ipairs(display_rows) do
+    if row.type == "group" and row.g == g then start_i = i; break end
+  end
+  if not start_i then return end  -- not present yet; created on next track assignment
+
+  local old_depth = display_rows[start_i].depth or 0
+  local end_i = last_row_of_group(g) or start_i
+
+  -- Extract the subtree (header + everything nested under it)
+  local subtree = {}
+  for i = start_i, end_i do subtree[#subtree+1] = display_rows[i] end
+  for i = end_i, start_i, -1 do table.remove(display_rows, i) end
+
+  -- Determine the new depth from the (possibly new) parent
+  local rt = groups[g].routes_to or 0
+  local new_depth = 0
+  if rt > 0 and rt <= NUM_GROUPS then
+    ensure_group(rt)
+    for _, row in ipairs(display_rows) do
+      if row.type == "group" and row.g == rt then new_depth = row.depth + 1; break end
+    end
+  end
+
+  -- Shift every row in the subtree by the depth delta, preserving its
+  -- internal structure (g's own nested subgroups keep their relative depth).
+  local delta = new_depth - old_depth
+  if delta ~= 0 then
+    for _, row in ipairs(subtree) do row.depth = (row.depth or 0) + delta end
+  end
+
+  -- Find where the relocated subtree should be re-inserted
+  local insert_pos
+  if rt > 0 and rt <= NUM_GROUPS then
+    -- Child of group rt: insert in sorted sibling order
+    local pg_header_pos, pg_depth = nil, 0
+    for i2, row in ipairs(display_rows) do
+      if row.type == "group" and row.g == rt then pg_header_pos = i2; pg_depth = row.depth; break end
+    end
+    insert_pos = (last_row_of_group(rt) or (pg_header_pos or 0)) + 1
+    if pg_header_pos then
+      for i2 = pg_header_pos + 1, #display_rows do
+        local r2 = display_rows[i2]
+        if (r2.depth or 0) <= pg_depth then break end
+        if r2.type == "group" and r2.depth == pg_depth + 1 and r2.g > g then
+          insert_pos = i2; break
+        end
+      end
+    end
+  else
+    -- Root group (routed to master or a bus): sorted among root groups,
+    -- before unassigned tracks and before higher-indexed root groups
+    insert_pos = #display_rows + 1
+    for i2, row in ipairs(display_rows) do
+      if row.type == "group" and row.depth == 0 and row.g > g then
+        insert_pos = i2; break
+      elseif row.type == "track" and row.depth == 0 then
+        insert_pos = i2; break
+      end
+    end
+  end
+
+  for k, row in ipairs(subtree) do
+    table.insert(display_rows, insert_pos + k - 1, row)
+  end
+
+  sync_groups_from_display()
+end
+
 -- Move a track row to under a target group (or to unassigned if g == NO_GROUP)
 local function assign_track_to_group(track_idx, g)
   -- Remove the track from its current position in display_rows
@@ -3086,52 +3408,6 @@ local function assign_track_to_group(track_idx, g)
     row.depth = 0
     display_rows[#display_rows+1] = row
   else
-    -- Ensure the full ancestor chain exists in display_rows before inserting
-    local function ensure_group(gg)
-      if not gg or not groups[gg] then return end  -- guard invalid index
-      for _, row in ipairs(display_rows) do
-        if row.type == "group" and row.g == gg then return end
-      end
-      -- Not present — ensure parent first, then insert this group
-      local pg = groups[gg] and (groups[gg].routes_to or 0) or 0
-      if pg > 0 and pg <= NUM_GROUPS then
-        ensure_group(pg)
-        local pg_depth = 0
-        local pg_header_pos = nil
-        for i2, row in ipairs(display_rows) do
-          if row.type == "group" and row.g == pg then
-            pg_depth = row.depth
-            pg_header_pos = i2
-            break
-          end
-        end
-        -- Insert gg in sorted order among siblings (children of pg)
-        local ins = (last_row_of_group(pg) or (pg_header_pos or 0)) + 1
-        if pg_header_pos then
-          for i2 = pg_header_pos + 1, #display_rows do
-            local r2 = display_rows[i2]
-            if (r2.depth or 0) <= pg_depth then break end  -- left parent subtree
-            if r2.type == "group" and r2.depth == pg_depth + 1 and r2.g > gg then
-              ins = i2; break  -- insert before this higher-indexed sibling
-            end
-          end
-        end
-        table.insert(display_rows, ins, { type="group", g=gg, depth=pg_depth+1 })
-      else
-        -- Root group: insert in sorted order among root groups,
-        -- before unassigned tracks and before root groups with higher index
-        local insert_pos = #display_rows + 1
-        for i2, row in ipairs(display_rows) do
-          if row.type == "group" and row.depth == 0 and row.g > gg then
-            insert_pos = i2; break  -- insert before higher-indexed root group
-          elseif row.type == "track" and row.depth == 0 then
-            insert_pos = i2; break  -- insert before unassigned tracks
-          end
-        end
-        table.insert(display_rows, insert_pos, { type="group", g=gg, depth=0 })
-      end
-    end
-
     ensure_group(g)
 
     -- Insert the track at the end of group g's subtree
@@ -3267,6 +3543,25 @@ local function apply_all_group_row_sends(val, scope_all)
 end
 
 -- Apply a send value to ALL send slots across all groups.
+local function apply_all_bus_row_sends(val, scope_all)
+  for b2 = 1, NUM_BUSES do
+    if buses[b2].folder_sends and (scope_all ~= false or bus_selected[b2]) then
+      for b3 = 1, NUM_BUSES do
+        for s3 = 1, #(buses[b3].sends or {}) do
+          if b3 ~= b2 and sa_bus["b"..b3.."_s"..s3] ~= false then
+            buses[b2].folder_sends["b:"..b3..":"..s3] = val ~= "" and val or nil
+          end
+        end
+      end
+      for s2 = 1, #global_sends do
+        if sa_bus["gs"..s2] ~= false then
+          buses[b2].folder_sends["gs:"..s2] = val ~= "" and val or nil
+        end
+      end
+    end
+  end
+end
+
 local function apply_all_sends_value(val, scope_all)
   for g2 = 1, NUM_GROUPS do
     for s2 = 1, #(groups[g2].sends or {}) do
@@ -4093,9 +4388,10 @@ local function draw_bus_panel(ctx, groups_w)
             push_undo()
             if bmod_c then for bb=1,NUM_BUSES do if bus_sel_snap[bb] then buses[bb].routes_to=0 end end end
             buses[b].routes_to=0
+            display_rows_dirty = true
           end
           if bim then r.ImGui_SetItemDefaultFocus(ctx) end
-          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xFF8888FF)
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xFF6666FF)
           for b2=1,NUM_BUSES do
             if b2 < b then  -- only busses above (lower index)
               local bm2=(brt==b2)
@@ -4103,6 +4399,7 @@ local function draw_bus_panel(ctx, groups_w)
                 push_undo()
                 if bmod_c then for bb=1,NUM_BUSES do if bus_sel_snap[bb] and bb>b2 then buses[bb].routes_to=b2 end end end
                 buses[b].routes_to=b2
+                display_rows_dirty = true
               end
               if bm2 then r.ImGui_SetItemDefaultFocus(ctx) end
             end
@@ -4153,7 +4450,8 @@ local function draw_bus_panel(ctx, groups_w)
           r.ImGui_PushStyleColor(ctx,r.ImGui_Col_Button(),0x1a3a1aFF)
           r.ImGui_PushStyleColor(ctx,r.ImGui_Col_ButtonHovered(),0x2a6a2aFF)
           if r.ImGui_Button(ctx,"+##bsadd"..b.."_"..s,22,0) then
-            push_undo(); buses[b].sends[s]={name="",template=nil,color_packed=opt_send_color_packed,pre_fader=false}
+            push_undo(); display_rows_dirty = true
+            buses[b].sends[s]={name="",template=nil,color_packed=opt_send_color_packed,pre_fader=false}
           end
           r.ImGui_PopStyleColor(ctx,2)
         end
@@ -4189,7 +4487,7 @@ local function draw_bus_panel(ctx, groups_w)
           r.ImGui_PushStyleColor(ctx,r.ImGui_Col_ButtonHovered(),0x8a2a2aFF)
           if r.ImGui_Button(ctx,"x##bsstc"..b.."_"..s,22,0) then
             if dlg_ShowMessageBox("Remove this send slot?","Remove Send",4)==6 then
-              push_undo(); table.remove(buses[b].sends,s); bsend_removed=true
+              push_undo(); display_rows_dirty=true; table.remove(buses[b].sends,s); bsend_removed=true
             end
           end
           r.ImGui_PopStyleColor(ctx,2)
@@ -4278,6 +4576,7 @@ local function draw_bus_panel(ctx, groups_w)
         push_undo(); NUM_BUSES=NUM_BUSES+1
         buses[NUM_BUSES]={name="Bus "..NUM_BUSES,color_packed=random_color(),sends={},pan_str="C",folder_template=nil,routes_to=0}
         rename_bus_buf[NUM_BUSES]="Bus "..NUM_BUSES
+        display_rows_dirty = true
       end
     else r.ImGui_Dummy(ctx,btn_b,0) end
     r.ImGui_SameLine(ctx,0,4)
@@ -4291,6 +4590,7 @@ local function draw_bus_panel(ctx, groups_w)
               buses[NUM_BUSES]={name="Bus "..NUM_BUSES,color_packed=random_color(),sends={},pan_str="C",folder_template=nil,routes_to=0}
               rename_bus_buf[NUM_BUSES]="Bus "..NUM_BUSES
             end
+            display_rows_dirty = true
           end
         end
       end
@@ -4301,6 +4601,7 @@ local function draw_bus_panel(ctx, groups_w)
     if r.ImGui_Button(ctx,"Reset Busses##rsb",btn_b,0) then
       if dlg_ShowMessageBox("Reset all busses to default?","Reset Busses",4)==6 then
         push_undo(); init_buses()
+        display_rows_dirty = true
       end
     end
     r.ImGui_SameLine(ctx,0,4)
@@ -4319,6 +4620,7 @@ local function draw_bus_panel(ctx, groups_w)
   if bus_pend_del then
     push_undo()
     table.remove(buses,bus_pend_del); table.remove(rename_bus_buf,bus_pend_del); NUM_BUSES=NUM_BUSES-1
+    display_rows_dirty = true
     for g=1,NUM_GROUPS do
       local rt=groups[g].routes_to or 0
       if rt<0 then local bi=-rt
@@ -4343,6 +4645,7 @@ local function draw_bus_panel(ctx, groups_w)
     local rbtmp=rename_bus_buf[bsrc]; table.remove(rename_bus_buf,bsrc); table.insert(rename_bus_buf,bdst,rbtmp)
     for bi=1,NUM_BUSES do local brt=buses[bi].routes_to or 0; if brt~=0 then buses[bi].routes_to=new_idx[brt] or 0 end end
     for g=1,NUM_GROUPS do local rt=groups[g].routes_to or 0; if rt<0 then groups[g].routes_to=-(new_idx[-rt] or 0) end end
+    display_rows_dirty = true
   end
   r.ImGui_Separator(ctx)
 
@@ -4633,17 +4936,25 @@ local function draw_group_panel(ctx, groups_w)
           if r.ImGui_Selectable(ctx, "-> Master##rtam"..g, is_master) and not is_master then
             push_undo()
             if mod_ctrl then
-              for gg = 1, NUM_GROUPS do if grp_sel_snap[gg] then groups[gg].routes_to = 0 end end
+              for gg = 1, NUM_GROUPS do
+                if grp_sel_snap[gg] then groups[gg].routes_to = 0; relocate_group_subtree(gg) end
+              end
             end
             groups[g].routes_to = 0
+            relocate_group_subtree(g)
           end
-          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xFF8888FF)
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xFF6666FF)
           for b2 = 1, NUM_BUSES do
             local is_bus_rt = (rt == -b2)
             if r.ImGui_Selectable(ctx, "-> "..(buses[b2] and buses[b2].name or "Bus "..b2).."##rtab"..g.."_"..b2, is_bus_rt) and not is_bus_rt then
               push_undo()
-              if mod_ctrl then for gg=1,NUM_GROUPS do if grp_sel_snap[gg] then groups[gg].routes_to=-b2 end end end
+              if mod_ctrl then
+                for gg=1,NUM_GROUPS do
+                  if grp_sel_snap[gg] then groups[gg].routes_to=-b2; relocate_group_subtree(gg) end
+                end
+              end
               groups[g].routes_to = -b2
+              relocate_group_subtree(g)
             end
             if is_bus_rt then r.ImGui_SetItemDefaultFocus(ctx) end
           end
@@ -4658,10 +4969,12 @@ local function draw_group_panel(ctx, groups_w)
                   for gg = 1, NUM_GROUPS do
                     if grp_sel_snap[gg] and not would_create_routing_cycle(gg, g2) then
                       groups[gg].routes_to = g2
+                      relocate_group_subtree(gg)
                     end
                   end
                 end
                 groups[g].routes_to = g2
+                relocate_group_subtree(g)
               end
               if is_rt_match then r.ImGui_SetItemDefaultFocus(ctx) end
             end
@@ -5291,6 +5604,7 @@ local function draw_global_sends_panel(ctx, groups_w)
     -- Deferred removal
     if gs_removed then
       table.remove(global_sends, gs_removed)
+      display_rows_dirty = true
       for i = 1, #tracks do
         if global_send_buf[i] and gs_removed <= #global_send_buf[i] then
           table.remove(global_send_buf[i], gs_removed)
@@ -5303,6 +5617,7 @@ local function draw_global_sends_panel(ctx, groups_w)
   if #global_sends < MAX_GLOBAL_SENDS then
     if r.ImGui_Button(ctx, "+ Add Global Send", groups_w, 0) then
       push_undo()
+      display_rows_dirty = true
       global_sends[#global_sends+1] = { name = "", template = nil, color_packed = opt_send_color_packed, pre_fader = false }
     end
   end
@@ -5648,6 +5963,7 @@ local function draw_options_panel(ctx, groups_w)
             opt_bus_pos = lbl == "Bot" and "bottom"
                        or lbl == "Bot Rev" and "bottom_reversed"
                        or "top"
+            display_rows_dirty = true
           end
           if sel then r.ImGui_SetItemDefaultFocus(ctx) end
         end
@@ -5716,7 +6032,7 @@ local function draw_options_panel(ctx, groups_w)
         local btn_w   = 20
         local route_w = math.floor(avail2 * 0.30)
         local name_w  = avail2 - btn_w - route_w - 10
-        grp_sends_route_w = route_w  -- store for Global Sends row to match
+        local _gsrw = route_w  -- store for Global Sends row to match
         r.ImGui_SetNextItemWidth(ctx, name_w)
         local nc, nv = r.ImGui_InputText(ctx, "##sgname", opt_sends_group_name)
         if nc then opt_sends_group_name = nv end
@@ -5774,7 +6090,7 @@ local function draw_options_panel(ctx, groups_w)
           local rkey = lbl=="to Bus" and "to_bus" or lbl=="add Group" and "add_group" or "to_master"
           local sel = (opt_global_routing == rkey)
           if r.ImGui_Selectable(ctx, lbl.."##gsr"..lbl, sel) and not sel then
-            push_undo(); opt_global_routing = rkey
+            push_undo(); opt_global_routing = rkey; display_rows_dirty = true
           end
           if sel then r.ImGui_SetItemDefaultFocus(ctx) end
         end
@@ -5805,7 +6121,7 @@ local function draw_options_panel(ctx, groups_w)
         r.ImGui_SameLine(ctx, 0, 4)
         local avail_gag = r.ImGui_GetContentRegionAvail(ctx)
         local gbtn_w   = 20
-        local groute_w = grp_sends_route_w  -- match Grp Sends Pos dropdown exactly
+        local groute_w = _gsrw or 90  -- match Grp Sends Pos dropdown exactly
         local gname_w  = avail_gag - gbtn_w - groute_w - 10
         r.ImGui_SetNextItemWidth(ctx, gname_w)
         local gnc,gnv = r.ImGui_InputText(ctx, "##ggname", opt_global_group_name)
@@ -6338,11 +6654,36 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
   -- given display_rows entry (mirrors the col_active / is_own_send logic used when
   -- rendering each cell).
   local function nav_cell_active(row, ci)
+    if ci > num_send_cols then
+      -- Global send column: groups, bus rows, bus-send rows, global-send rows
+      -- are always editable; global-send row is greyed for its own gs column.
+      if row.type == "group" then return true end
+      if row.type == "bus" then return true end
+      if row.type == "bussend" then return true end
+      if row.type == "globalsend" then
+        local gs_col_idx = ci - num_send_cols  -- which global send col
+        return gs_col_idx ~= row.gs  -- greyed for own column
+      end
+      if row.type == "track" then
+        local t2 = tracks[row.idx]
+        if not t2 then return false end
+        local is_pb = (row.idx > 1) and (tracks[row.idx-1] and tracks[row.idx-1].stereo or false)
+        return not is_pb
+      end
+      return false
+    end
     local sc = active_sc[ci]
     if not sc then return false end
     if row.type == "group" then
-      local is_own_send = (sc.type ~= "bus") and (sc.g == row.g)
-      return not is_own_send
+      -- Group rows only have active send tabs for: bus sends, global sends
+      -- (handled separately), and sends belonging to an ancestor group.
+      local is_inactive = (sc.type ~= "bus") and not is_group_descendant(row.g, sc.g)
+      return not is_inactive
+    elseif row.type == "bus" then
+      -- Bus rows: active for other buses' send slots, inactive for own and group sends
+      return sc.type == "bus" and sc.b ~= row.b
+    elseif row.type == "bussend" or row.type == "globalsend" or row.type == "globalgroup" then
+      return false  -- only global send cols active (handled above)
     elseif row.type == "track" then
       local t2 = tracks[row.idx]
       if not t2 then return false end
@@ -6381,23 +6722,34 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
       ri = ri + dir
       if ri < 1 or ri > #display_rows then return nil end
       local row = display_rows[ri]
-      if row.type == "track" or row.type == "group" then
+      local rt = row.type
+      if rt=="track" or rt=="group" or rt=="bus" or rt=="bussend"
+         or rt=="globalsend" or rt=="globalgroup" then
         if not require_active or col == 5 then return ri end
-        if nav_cell_active(row, col - 6) then return ri end
+        if col > 6 then
+          if nav_cell_active(row, col - 6) then return ri end
+        end
       end
     end
   end
   -- Call right before creating an InputText at (row_i, col): if this cell was
   -- requested as the navigation target, focus it (and begin editing).
   local function nav_maybe_focus(row_i, col)
-    if nav_focus_req and nav_focus_req.row_i == row_i and nav_focus_req.col == col then
+    if nav_state.focus_req and nav_state.focus_req.row_i == row_i and nav_state.focus_req.col == col then
       r.ImGui_SetKeyboardFocusHere(ctx)
-      nav_focus_req = nil
+      nav_state.focus_req = nil
+      nav_just_jumped = true
     end
   end
-  -- Ordered list of navigable columns within a row: Pan (5), then each send col.
+  -- Ordered list of navigable columns within a row: Pan (5), then each group/bus
+  -- send col, then each global send col.
   local nav_cols = {5}
   for ci = 1, num_send_cols do nav_cols[#nav_cols+1] = 6 + ci end
+  for gs = 1, num_gs do nav_cols[#nav_cols+1] = 6 + num_send_cols + gs end
+
+  -- (draw_connectors, pan_field, sc_btn moved below, after nav_check_arrows exists)
+
+  local nav_just_jumped = false  -- true on the frame SetKeyboardFocusHere fired: skip nav_check_arrows
   -- Find the next navigable column in direction `dir` (-1/+1) from `start_col`
   -- within the same row. If `require_active` is true, skip non-editable send cells.
   local function nav_find_col(row, start_col, dir, require_active)
@@ -6416,6 +6768,8 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
   -- check for Up/Down/Left/Right arrow presses and queue the next navigation target.
   local function nav_check_arrows(row_i, col)
     if not r.ImGui_IsItemFocused(ctx) then return end
+    nav_state.next = { row_i = row_i, col = col }
+    if nav_just_jumped then return end  -- skip keys on the jump frame
     local ctrl = r.ImGui_IsKeyDown(ctx, r.ImGui_Key_LeftCtrl())
                or r.ImGui_IsKeyDown(ctx, r.ImGui_Key_RightCtrl())
     local up    = r.ImGui_IsKeyPressed(ctx, r.ImGui_Key_UpArrow(), true)
@@ -6425,13 +6779,45 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
     if up or down then
       local dir = up and -1 or 1
       local target = nav_find_row(row_i, dir, col, ctrl)
-      if target then nav_focus_req = { row_i = target, col = col } end
+      if target then nav_state.focus_req = { row_i = target, col = col } end
     elseif left or right then
       local dir = left and -1 or 1
       local row = display_rows[row_i]
       local target_col = nav_find_col(row, col, dir, ctrl)
-      if target_col then nav_focus_req = { row_i = row_i, col = target_col } end
+      if target_col then nav_state.focus_req = { row_i = row_i, col = target_col } end
     end
+  end
+
+  -- ── pan_field: centered pan InputText, returns (changed, value) ──────────
+  -- (defined here, after nav_maybe_focus/nav_check_arrows, since it calls both)
+  local function pan_field(row_i, pan_val, field_id)
+    r.ImGui_SetNextItemWidth(ctx, -1)
+    local valid = pan_val == "" or parse_pan(pan_val) ~= nil
+    local tw    = r.ImGui_CalcTextSize(ctx, pan_val)
+    r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FramePadding(), math.max(2, math.floor((36-tw)/2)), 3)
+    if not valid then r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x6e1a1aFF) end
+    nav_maybe_focus(row_i, 5)
+    local chg, val = r.ImGui_InputText(ctx, field_id, pan_val, r.ImGui_InputTextFlags_AutoSelectAll())
+    nav_check_arrows(row_i, 5)
+    if not valid then r.ImGui_PopStyleColor(ctx) end
+    r.ImGui_PopStyleVar(ctx)
+    return chg, val
+  end
+
+  -- ── sc_btn: SC button (grey/green), calls on_click() when pressed ────────
+  local function sc_btn(sc_list, btn_id, on_click)
+    local has = sc_list and #sc_list > 0
+    if has then
+      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(),        0x1a4a1aFF)
+      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), 0x2a6a2aFF)
+      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),          0xAAFFAAFF)
+    else
+      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(),        0x2a2a2aFF)
+      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), 0x3a3a3aFF)
+      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),          0x666666FF)
+    end
+    if r.ImGui_Button(ctx, btn_id, -1, 0) then on_click() end
+    r.ImGui_PopStyleColor(ctx, 3)
   end
 
   -- Reverse touchpad horizontal scroll for the track table
@@ -6454,10 +6840,133 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
     end
     local col0_base = 30
     local col0_w = col0_base * (1 + max_depth)
+    -- Precompute each group's/bus's subtree range/depth/color for tree connector lines
+    local group_range = {}
+    for ri, drow in ipairs(display_rows) do
+      if (drow.type == "group" and groups[drow.g]) or (drow.type == "bus" and buses[drow.b])
+        or drow.type == "globalgroup" then
+        local key   = drow.type == "group" and drow.g
+                   or drow.type == "bus"   and ("b"..drow.b)
+                   or "globalgroup"
+        local color = drow.type == "group" and to_imgui_color(groups[drow.g].color_packed, 255)
+                   or drow.type == "bus"   and to_imgui_color(bus_use_panel_color and buses[drow.b].color_packed or bus_color_packed, 255)
+                   or to_imgui_color(opt_global_group_color, 255)
+        local depth = drow.depth or 0
+        -- For globalgroup: children are strictly globalsend rows
+        if drow.type == "globalgroup" then
+          local ge = ri
+          for k = ri + 1, #display_rows do
+            if display_rows[k].type == "globalsend" then ge = k else break end
+          end
+          group_range[key] = { start_i=ri, end_i=ge, reversed=false, depth=depth, color=color }
+        -- For bottom_reversed buses: children appear BEFORE the header in the list,
+        -- so look backward for children instead of forward.
+        elseif drow.type == "bus" and opt_bus_pos == "bottom_reversed" then
+          local first_child = ri  -- tracks the topmost (lowest index) child row
+          local direct_first = ri -- tracks the topmost DIRECT (depth+1) child row
+          for k = ri - 1, 1, -1 do
+            local dr = display_rows[k]
+            if (dr.depth or 0) > depth then
+              first_child = k
+              if (dr.depth or 0) == depth + 1 then direct_first = k end
+            else
+              break
+            end
+          end
+          group_range[key] = {
+            start_i  = direct_first,  -- topmost direct child
+            end_i    = ri,            -- the bus header row
+            reversed = true,
+            depth    = depth,
+            color    = color,
+          }
+        elseif drow.type ~= "globalgroup" then
+          -- Normal forward subtree
+          local subtree_end = ri
+          for k = ri + 1, #display_rows do
+            if (display_rows[k].depth or 0) > depth then subtree_end = k else break end
+          end
+          local direct_end = ri
+          for k = ri + 1, subtree_end do
+            if (display_rows[k].depth or 0) == depth + 1 then direct_end = k end
+          end
+          group_range[key] = {
+            start_i  = ri,
+            end_i    = direct_end,
+            reversed = false,
+            depth    = depth,
+            color    = color,
+          }
+        end
+      end
+    end
+    local LINE_OFFSET = 8
+    local COL0_GAP    = col0_base / 3  -- slight left margin before root-level badges
+    local row_h       = r.ImGui_GetFrameHeight(ctx)
+    local draw_list   = r.ImGui_GetWindowDrawList(ctx)
+
+  -- ── draw_connectors: tree-connector lines for col 0 (needs group_range,
+  --    col0_base, LINE_OFFSET, draw_list — all in scope only after this point) ──
+  local function draw_connectors(row_i, row_depth, cx0, y0, y1)
+    local ymid = (y0 + y1) / 2
+    for _, gr in pairs(group_range) do
+      local x_line = cx0 + gr.depth * col0_base + LINE_OFFSET
+      local _sc = gr.color
+      local drow = display_rows[row_i]
+      if drow then
+        if drow.type=="globalsend" and global_sends[drow.gs] then
+          _sc = to_imgui_color(global_sends[drow.gs].color_packed, 255)
+        elseif drow.type=="bussend" and buses[drow.b] and buses[drow.b].sends[drow.s] then
+          _sc = to_imgui_color(buses[drow.b].sends[drow.s].color_packed or buses[drow.b].color_packed, 255)
+        end
+      end
+      if gr.reversed then
+        if row_i >= gr.start_i and row_i < gr.end_i then
+          if row_i == gr.start_i then
+            r.ImGui_DrawList_AddLine(draw_list, x_line, ymid, x_line, y1, gr.color, 1.5)
+            r.ImGui_DrawList_AddLine(draw_list, x_line, ymid, x_line + col0_base - LINE_OFFSET, ymid, _sc, 1.5)
+          else
+            r.ImGui_DrawList_AddLine(draw_list, x_line, y0, x_line, y1, gr.color, 1.5)
+            if row_depth == gr.depth + 1 then
+              r.ImGui_DrawList_AddLine(draw_list, x_line, ymid, x_line + col0_base - LINE_OFFSET, ymid, _sc, 1.5)
+            end
+          end
+        end
+      else
+        if row_i > gr.start_i and row_i <= gr.end_i then
+          if row_i == gr.end_i then
+            r.ImGui_DrawList_AddLine(draw_list, x_line, y0, x_line, ymid, gr.color, 1.5)
+            r.ImGui_DrawList_AddLine(draw_list, x_line, ymid, x_line + col0_base - LINE_OFFSET, ymid, _sc, 1.5)
+          else
+            r.ImGui_DrawList_AddLine(draw_list, x_line, y0, x_line, y1, gr.color, 1.5)
+            if row_depth == gr.depth + 1 then
+              r.ImGui_DrawList_AddLine(draw_list, x_line, ymid, x_line + col0_base - LINE_OFFSET, ymid, _sc, 1.5)
+            end
+          end
+        end
+      end
+    end
+  end
+
+    -- First/last bus-row index, to insert a half-height spacer between the
+    -- bus block and the groups/tracks block.
+    local first_bus_i, last_bus_i = nil, nil
+    local first_gs_i, last_gs_i   = nil, nil
+    for ri, drow in ipairs(display_rows) do
+      if drow.type == "bus" or drow.type == "bussend" then
+        if not first_bus_i then first_bus_i = ri end
+        last_bus_i = ri
+      end
+      if drow.type == "globalsend" or drow.type == "globalgroup" then
+        if not first_gs_i then first_gs_i = ri end
+        last_gs_i = ri
+      end
+    end
+    col0_w = col0_w + COL0_GAP
     r.ImGui_TableSetupColumn(ctx, "#",          r.ImGui_TableColumnFlags_WidthFixed(),   col0_w)
     r.ImGui_TableSetupColumn(ctx, "##selcol",   r.ImGui_TableColumnFlags_WidthFixed(),   22)
     r.ImGui_TableSetupColumn(ctx, "Name",       r.ImGui_TableColumnFlags_WidthFixed(), 120)
-    r.ImGui_TableSetupColumn(ctx, "Group",      r.ImGui_TableColumnFlags_WidthFixed(), 120)
+    r.ImGui_TableSetupColumn(ctx, "Destination", r.ImGui_TableColumnFlags_WidthFixed(), 120)
     r.ImGui_TableSetupColumn(ctx, "\xE2\x97\x8E\xE2\x97\x8E", r.ImGui_TableColumnFlags_WidthFixed(),  22)
     r.ImGui_TableSetupColumn(ctx, "Pan",        r.ImGui_TableColumnFlags_WidthFixed(),  36)
     r.ImGui_TableSetupColumn(ctx, "SC",         r.ImGui_TableColumnFlags_WidthFixed(),  28)
@@ -6511,21 +7020,88 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
         r.ImGui_SetCursorPosX(ctx, r.ImGui_GetCursorPosX(ctx) + math.max(0, (cw - tw) / 2))
       end
       if hc and hc.is_checkbox then
-        -- Select-all checkbox in header
+        -- Select-all checkbox in header: reflects/sets selection across
+        -- tracks, groups, buses, bus sends, and global sends.
         local all_sel = #tracks > 0
         for _, t2 in ipairs(tracks) do if not t2.selected then all_sel = false; break end end
-        for g2=1,NUM_GROUPS do if not (groups[g2] and groups[g2].selected) then all_sel=false; break end end
+        if all_sel then for g2=1,NUM_GROUPS do if not (groups[g2] and groups[g2].selected) then all_sel=false; break end end end
+        if all_sel then for b2=1,NUM_BUSES do if not (buses[b2] and buses[b2].tp_selected) then all_sel=false; break end end end
+        if all_sel then for b2=1,NUM_BUSES do for s2=1,#(buses[b2].sends or {}) do
+          if not buses[b2].sends[s2].selected then all_sel=false end end end end
+        if all_sel then for n2=1,#global_sends do if not global_sends[n2].selected then all_sel=false; break end end end
         local cb_chg2, cb_new2 = r.ImGui_Checkbox(ctx, "##selhdr", all_sel)
         if cb_chg2 then
           for _, t2 in ipairs(tracks) do t2.selected = cb_new2 end
           for g2=1,NUM_GROUPS do if groups[g2] then groups[g2].selected = cb_new2 end end
+          for b2=1,NUM_BUSES do if buses[b2] then buses[b2].tp_selected = cb_new2 end end
+          for b2=1,NUM_BUSES do for s2=1,#(buses[b2].sends or {}) do buses[b2].sends[s2].selected = cb_new2 end end
+          for n2=1,#global_sends do global_sends[n2].selected = cb_new2 end
+        end
+        if r.ImGui_IsItemClicked(ctx, r.ImGui_MouseButton_Right()) then
+          sel_popup_open = true
+          r.ImGui_OpenPopup(ctx, "##sel_cat_popup")
         end
       elseif hc then
         if hc.color then r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), hc.color) end
         r.ImGui_TableHeader(ctx, hc.label .. "##trkhdr" .. ci)
         if hc.color then r.ImGui_PopStyleColor(ctx) end
+        if nav_state.current and nav_state.current.col == ci then
+          local hx0, hy0 = r.ImGui_GetItemRectMin(ctx)
+          local hx1, hy1 = r.ImGui_GetItemRectMax(ctx)
+          local hdl = r.ImGui_GetWindowDrawList(ctx)
+          r.ImGui_DrawList_AddRect(hdl, hx0, hy0, hx1, hy1, 0xFFFFFFFFFF, 0, 0, 1.5)
+        end
       else
         r.ImGui_TableHeader(ctx, "##trkhdr" .. ci)
+      end
+    end
+
+
+    -- Selection-category popup (opened by right-clicking the select-all checkbox)
+    if sel_popup_open then
+      r.ImGui_SetNextWindowSize(ctx, 160, 0)
+      if r.ImGui_BeginPopup(ctx, "##sel_cat_popup") then
+        local alt_held = r.ImGui_IsKeyDown(ctx, r.ImGui_Key_LeftAlt())
+                       or r.ImGui_IsKeyDown(ctx, r.ImGui_Key_RightAlt())
+        local function clear_all_selection()
+          for _, t2 in ipairs(tracks) do t2.selected = false end
+          for g2=1,NUM_GROUPS do if groups[g2] then groups[g2].selected = false end end
+          for b2=1,NUM_BUSES do if buses[b2] then buses[b2].tp_selected = false end end
+          for b2=1,NUM_BUSES do for s2=1,#(buses[b2].sends or {}) do buses[b2].sends[s2].selected = false end end
+          for n2=1,#global_sends do global_sends[n2].selected = false end
+        end
+        if r.ImGui_Selectable(ctx, "Tracks") then
+          if alt_held then clear_all_selection() end
+          for _, t2 in ipairs(tracks) do t2.selected = true end
+          r.ImGui_CloseCurrentPopup(ctx); sel_popup_open = false
+        end
+        if r.ImGui_Selectable(ctx, "Parents") then
+          if alt_held then clear_all_selection() end
+          for g2=1,NUM_GROUPS do
+            if groups[g2] and (groups[g2].routes_to or 0) <= 0 then groups[g2].selected = true end
+          end
+          r.ImGui_CloseCurrentPopup(ctx); sel_popup_open = false
+        end
+        if r.ImGui_Selectable(ctx, "Subs") then
+          if alt_held then clear_all_selection() end
+          for g2=1,NUM_GROUPS do
+            if groups[g2] and (groups[g2].routes_to or 0) > 0 then groups[g2].selected = true end
+          end
+          r.ImGui_CloseCurrentPopup(ctx); sel_popup_open = false
+        end
+        if r.ImGui_Selectable(ctx, "Bus sends") then
+          if alt_held then clear_all_selection() end
+          for b2=1,NUM_BUSES do for s2=1,#(buses[b2].sends or {}) do buses[b2].sends[s2].selected = true end end
+          r.ImGui_CloseCurrentPopup(ctx); sel_popup_open = false
+        end
+        if r.ImGui_Selectable(ctx, "Global sends") then
+          if alt_held then clear_all_selection() end
+          for n2=1,#global_sends do global_sends[n2].selected = true end
+          r.ImGui_CloseCurrentPopup(ctx); sel_popup_open = false
+        end
+        r.ImGui_EndPopup(ctx)
+      else
+        sel_popup_open = false
       end
     end
 
@@ -6533,38 +7109,587 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
     if display_rows_dirty then build_display_rows(); display_rows_dirty = false end
 
     for _row_i, row in ipairs(display_rows) do
+    -- Half-height spacer between the bus block and groups/tracks
+    if first_bus_i and _row_i == first_bus_i and opt_bus_pos ~= "top" and first_bus_i > 1 then
+      r.ImGui_TableNextRow(ctx, 0, row_h * 0.5)
+          r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_RowBg0(), 0x666666FF)
+          r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_RowBg1(), 0x666666FF)
+    end
+    -- Half-height spacer before the global send block
+    if first_gs_i and _row_i == first_gs_i and first_gs_i > 1 then
+      r.ImGui_TableNextRow(ctx, 0, row_h * 0.5)
+          r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_RowBg0(), 0x666666FF)
+          r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_RowBg1(), 0x666666FF)
+    end
     local i = row.type == "track" and row.idx or nil
     local t = i and tracks[i] or nil
     local is_group_row = row.type == "group"
     local g_row = is_group_row and row.g or nil
-    -- Skip stale group rows whose group no longer exists
+    local is_bus_row = row.type == "bus"
+    local b_row = is_bus_row and row.b or nil
+    -- bussend/globalsend handled below; expose for master-stub logic in col0
+    local bs_row_b = (row.type == "bussend") and row.b or nil
+    local bs_row_s = (row.type == "bussend") and row.s or nil
+    -- Skip stale group/bus rows whose group/bus no longer exists
     if is_group_row and (not g_row or not groups[g_row]) then
       display_rows_dirty = true
       goto continue
     end
-    local row_depth = row.depth or 0
+    if is_bus_row and (not b_row or not buses[b_row]) then
+      display_rows_dirty = true
+      goto continue
+    end
+    local is_bussend_row   = row.type == "bussend"
+    local is_globalsend_row = row.type == "globalsend"
+    local is_globalgroup_row = row.type == "globalgroup"
+    -- Guard: skip stale globalgroup row if routing changed away from add_group
+    if is_globalgroup_row and opt_global_routing ~= "add_group" then
+      display_rows_dirty = true; goto continue
+    end
+    local gs_row_idx = is_globalsend_row and row.gs or nil
+    if is_bussend_row and (not buses[row.b] or not buses[row.b].sends[row.s]) then
+      display_rows_dirty = true; goto continue
+    end
+    if is_globalsend_row and not global_sends[gs_row_idx] then
+      display_rows_dirty = true; goto continue
+    end
+
+    -- Bus row: compact dedicated rendering (name, routing, pan; sends not yet wired)
+    if is_bus_row then
+      local row_depth = row.depth or 0
+      r.ImGui_TableNextRow(ctx)
+      local nav_row_hl = nav_state.current and nav_state.current.row_i == _row_i
+      if nav_row_hl then
+        r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_RowBg1(), 0x2a4a6a22)
+      end
+      r.ImGui_TableSetColumnIndex(ctx, 1)
+      local bselc, bselv = r.ImGui_Checkbox(ctx, "##bsel"..b_row, buses[b_row].tp_selected or false)
+      if bselc then buses[b_row].tp_selected = bselv end
+
+      -- Col 0: tree-connector lines + bus color swatch
+      r.ImGui_TableSetColumnIndex(ctx, 0)
+      do
+        local base_x, base_y = r.ImGui_GetCursorScreenPos(ctx)
+        local content_x0 = base_x + COL0_GAP
+        local y0, y1 = base_y, base_y + row_h
+        local ymid   = (y0 + y1) / 2
+        draw_connectors(_row_i, row_depth, content_x0, y0, y1)
+        -- Root-level (depth 0) buses always route to Master -> connector stub
+        if row_depth == 0 then
+          local br2 = group_range["b"..b_row]
+          local stub_color = br2 and br2.color
+          if stub_color then
+            r.ImGui_DrawList_AddLine(draw_list, base_x, ymid, content_x0, ymid, stub_color, 1.5)
+          end
+        end
+        local indent_w = row_depth * col0_base
+        r.ImGui_SetCursorPosX(ctx, r.ImGui_GetCursorPosX(ctx) + indent_w + COL0_GAP)
+        local ic = to_imgui_color(bus_use_panel_color and buses[b_row].color_packed or bus_color_packed, 255)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(),        0x000000FF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), 0x000000FF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonActive(),  0x000000FF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),   0xFFFFFFFF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Border(), ic)
+        r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FrameBorderSize(), 2)
+        r.ImGui_Button(ctx, "B"..b_row.."##busnum"..b_row, col0_base, 0)
+        r.ImGui_PopStyleVar(ctx)
+        r.ImGui_PopStyleColor(ctx, 5)
+      end
+
+      -- Col 2: bus name (editable, mirrors Bus Panel)
+      r.ImGui_TableSetColumnIndex(ctx, 2)
+      r.ImGui_SetNextItemWidth(ctx, -1)
+      do
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), nav_row_hl and 0x2a4a6a55 or 0x1e1e1eFF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),    0xFF6666FF)
+        if nav_row_hl then
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Border(), 0xFFFFFFFFFF)
+          r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FrameBorderSize(), 1.5)
+        end
+        local bnc, bnv = r.ImGui_InputText(ctx, "##busname"..b_row, rename_bus_buf[b_row] or buses[b_row].name, r.ImGui_InputTextFlags_AutoSelectAll())
+        if bnc then push_undo_debounced(); rename_bus_buf[b_row] = bnv; buses[b_row].name = bnv end
+        if nav_row_hl then
+          r.ImGui_PopStyleColor(ctx, 1)
+          r.ImGui_PopStyleVar(ctx)
+        end
+        r.ImGui_PopStyleColor(ctx, 2)
+      end
+
+      -- Col 3: bus routing (-> Master / -> Bus N), read-only
+      r.ImGui_TableSetColumnIndex(ctx, 3)
+      r.ImGui_SetNextItemWidth(ctx, -1)
+      do
+        local brt = buses[b_row].routes_to or 0
+        local rt_str = (brt > 0 and brt <= NUM_BUSES and ("\xE2\x86\x92 " .. (buses[brt].name ~= "" and buses[brt].name or ("Bus "..brt)))) or "\xE2\x86\x92 Master"
+        local rt_col = brt > 0 and 0xFF6666FF or 0x888888FF
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x1e1e1eFF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),    rt_col)
+        r.ImGui_InputText(ctx, "##brt_ro"..b_row, rt_str, r.ImGui_InputTextFlags_ReadOnly())
+        r.ImGui_PopStyleColor(ctx, 2)
+      end
+
+      -- Col 5: bus pan
+      r.ImGui_TableSetColumnIndex(ctx, 5)
+      do local c,v=pan_field(_row_i,buses[b_row].pan_str or "C","##buspan"..b_row)
+        if c then push_undo_debounced();buses[b_row].pan_str=v end end
+
+      -- SC button
+      r.ImGui_TableSetColumnIndex(ctx, 6)
+      if not buses[b_row].sc_dests then buses[b_row].sc_dests={} end
+      sc_btn(buses[b_row].sc_dests,"SC##scbtnb"..b_row,function()
+        pending_sc_popup={is_group=false,idx=b_row,row_i=_row_i,row_type="bus",multi=false,
+          targets={{is_group=false,idx=b_row,row_type="bus"}}}
+        sc_search_buf="";r.ImGui_OpenPopup(ctx,"##sc_popup") end)
+      -- Send cols: inactive for own bus sends, active for other bus sends
+      for ci = 1, num_send_cols do
+        r.ImGui_TableSetColumnIndex(ctx, 6 + ci)
+        r.ImGui_SetNextItemWidth(ctx, -1)
+        local sc2 = active_sc[ci]
+        local bus_cell_active = sc2 and sc2.type == "bus" and sc2.b ~= b_row
+        if bus_cell_active then
+          if not buses[b_row].folder_sends then buses[b_row].folder_sends = {} end
+          local skey2 = "b:"..sc2.b..":"..sc2.s
+          local bsv = buses[b_row].folder_sends[skey2] or ""
+          local bsvalid = (bsv == "") or (parse_db(bsv) ~= nil)
+          local bspx = math.max(2, math.floor((45 - #bsv*7)/2))
+          r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FramePadding(), bspx, 3)
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x401515FF)
+          if not bsvalid then r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x6e1a1aFF) end
+          nav_maybe_focus(_row_i, 6 + ci)
+          local bsc2, bsv2 = r.ImGui_InputText(ctx, "##busfsend"..b_row.."_"..ci, bsv, r.ImGui_InputTextFlags_AutoSelectAll())
+          nav_check_arrows(_row_i, 6 + ci)
+          if not bsvalid then r.ImGui_PopStyleColor(ctx) end
+          r.ImGui_PopStyleColor(ctx); r.ImGui_PopStyleVar(ctx)
+          if bsc2 then push_undo_debounced(); buses[b_row].folder_sends[skey2] = bsv2 ~= "" and bsv2 or nil end
+        else
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x1e1e1eFF)
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),    0x333333FF)
+          nav_maybe_focus(_row_i, 6 + ci)
+          r.ImGui_InputText(ctx, "##bsend"..b_row.."_"..ci, "", r.ImGui_InputTextFlags_AutoSelectAll())
+          nav_check_arrows(_row_i, 6 + ci)
+          r.ImGui_PopStyleColor(ctx, 2)
+        end
+      end
+      -- Global send cols: always active for bus rows
+      for gs = 1, num_gs do
+        r.ImGui_TableSetColumnIndex(ctx, 6 + num_send_cols + gs)
+        r.ImGui_SetNextItemWidth(ctx, -1)
+        if not buses[b_row].folder_sends then buses[b_row].folder_sends = {} end
+        local gskey2 = "gs:"..gs
+        local bgsv = buses[b_row].folder_sends[gskey2] or ""
+        local bgsvalid = (bgsv == "") or (parse_db(bgsv) ~= nil)
+        local bgspx = math.max(2, math.floor((45 - #bgsv*7)/2))
+        r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FramePadding(), bgspx, 3)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x401515FF)
+        if not bgsvalid then r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x6e1a1aFF) end
+        nav_maybe_focus(_row_i, 6 + num_send_cols + gs)
+        local bgscc, bgsvv = r.ImGui_InputText(ctx, "##bgsend2"..b_row.."_"..gs, bgsv, r.ImGui_InputTextFlags_AutoSelectAll())
+        nav_check_arrows(_row_i, 6 + num_send_cols + gs)
+        if not bgsvalid then r.ImGui_PopStyleColor(ctx) end
+        r.ImGui_PopStyleColor(ctx); r.ImGui_PopStyleVar(ctx)
+        if bgscc then push_undo_debounced(); buses[b_row].folder_sends[gskey2] = bgsvv ~= "" and bgsvv or nil end
+      end
+
+      -- Half-height spacer between the bus block and groups/tracks
+      if opt_bus_pos == "top" and _row_i == last_bus_i and last_bus_i < #display_rows then
+        r.ImGui_TableNextRow(ctx, 0, row_h * 0.5)
+              r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_RowBg0(), 0x666666FF)
+          r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_RowBg1(), 0x666666FF)
+      end
+
+      goto continue
+    end
+
+    local row_depth = row.depth or 0  -- used by bus-send, global-send and main block
+    local bsend = is_bussend_row and buses[row.b] and buses[row.b].sends[row.s] or nil
+
+    -- ── Bus send row ───────────────────────────────────────────────────────
+    if is_bussend_row then
+      if not bsend then goto continue end
+      if not bsend.folder_sends then bsend.folder_sends = {} end
+      r.ImGui_TableNextRow(ctx)
+      local nav_row_hl = nav_state.current and nav_state.current.row_i == _row_i
+      if nav_row_hl then
+        r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_RowBg1(), 0x2a4a6a22)
+      end
+      r.ImGui_TableSetColumnIndex(ctx, 1)
+      local bsselc, bsselv = r.ImGui_Checkbox(ctx, "##bssel"..row.b.."_"..row.s, bsend.selected or false)
+      if bsselc then bsend.selected = bsselv end
+      -- Col 0: tree connectors + bus color swatch with send name badge
+      r.ImGui_TableSetColumnIndex(ctx, 0)
+      do
+        local base_x, base_y = r.ImGui_GetCursorScreenPos(ctx)
+        local content_x0 = base_x + COL0_GAP
+        local y0, y1 = base_y, base_y + row_h
+        local ymid   = (y0 + y1) / 2
+        draw_connectors(_row_i, row_depth, content_x0, y0, y1)
+        r.ImGui_SetCursorPosX(ctx, r.ImGui_GetCursorPosX(ctx) + row_depth * col0_base + COL0_GAP)
+        local bsic = to_imgui_color(bsend.color_packed or buses[row.b].color_packed, 255)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(),        0x000000FF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), 0x000000FF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonActive(),  0x000000FF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),   0xFFFFFFFF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Border(), bsic)
+        r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FrameBorderSize(), 2)
+        r.ImGui_Button(ctx, "BS##bsnum"..row.b.."_"..row.s, col0_base, 0)
+        r.ImGui_PopStyleVar(ctx)
+        r.ImGui_PopStyleColor(ctx, 5)
+      end
+      -- Col 2: send name (read-only)
+      r.ImGui_TableSetColumnIndex(ctx, 2)
+      r.ImGui_SetNextItemWidth(ctx, -1)
+      do
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), nav_row_hl and 0x2a4a6a55 or 0x1e1e1eFF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xFF6666FF)
+        if nav_row_hl then
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Border(), 0xFFFFFFFFFF)
+          r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FrameBorderSize(), 1.5)
+        end
+        r.ImGui_InputText(ctx, "##bsname"..row.b.."_"..row.s, bsend.name or "", r.ImGui_InputTextFlags_ReadOnly())
+        if nav_row_hl then r.ImGui_PopStyleColor(ctx, 1); r.ImGui_PopStyleVar(ctx) end
+        r.ImGui_PopStyleColor(ctx, 2)
+      end
+      -- Col 3: routing label (to master/bus — same as parent bus for now)
+      r.ImGui_TableSetColumnIndex(ctx, 3)
+      r.ImGui_SetNextItemWidth(ctx, -1)
+      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x1e1e1eFF)
+      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xFF6666FF)
+      local bs_parent_name = buses[row.b].name ~= "" and buses[row.b].name or ("Bus "..row.b)
+      r.ImGui_InputText(ctx, "##bsrt"..row.b.."_"..row.s, "\xE2\x86\x92 "..bs_parent_name, r.ImGui_InputTextFlags_ReadOnly())
+      r.ImGui_PopStyleColor(ctx, 2)
+      -- Col 5: bus send pan
+      r.ImGui_TableSetColumnIndex(ctx, 5)
+      do if not bsend.pan_str then bsend.pan_str="C" end
+        local c,v=pan_field(_row_i,bsend.pan_str,"##bspan"..row.b.."_"..row.s)
+        if c then push_undo_debounced();bsend.pan_str=v end end
+      -- SC
+      r.ImGui_TableSetColumnIndex(ctx, 6)
+      if not bsend.sc_dests then bsend.sc_dests={} end
+      sc_btn(bsend.sc_dests,"SC##scbtnbs"..row.b.."_"..row.s,function()
+        pending_sc_popup={is_group=false,idx=row.s,row_i=_row_i,row_type="bussend",
+          bus_idx=row.b,multi=false,targets={{is_group=false,idx=row.s,row_type="bussend",bus_idx=row.b}}}
+        sc_search_buf="";r.ImGui_OpenPopup(ctx,"##sc_popup") end)
+      -- Send cols: all greyed (bussend sends to other buses/globals, not to group sends)
+      for ci = 1, num_send_cols do
+        r.ImGui_TableSetColumnIndex(ctx, 6 + ci)
+        r.ImGui_SetNextItemWidth(ctx, -1)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x1e1e1eFF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0x333333FF)
+        nav_maybe_focus(_row_i, 6 + ci)
+        r.ImGui_InputText(ctx, "##bss"..row.b.."_"..row.s.."_"..ci, "", r.ImGui_InputTextFlags_AutoSelectAll())
+        nav_check_arrows(_row_i, 6 + ci)
+        r.ImGui_PopStyleColor(ctx, 2)
+      end
+      -- Global send cols: editable (folder_sends on the bssend)
+      for gs = 1, num_gs do
+        r.ImGui_TableSetColumnIndex(ctx, 6 + num_send_cols + gs)
+        r.ImGui_SetNextItemWidth(ctx, -1)
+        if nav_state.current and nav_state.current.col == 6 + num_send_cols + gs then
+          local bg_col = (nav_state.current.row_i == _row_i) and 0x2a4a6a55 or 0x2a4a6a22
+          r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_CellBg(), bg_col)
+        end
+        local gskey = "gs:"..gs
+        local bsgsval = bsend.folder_sends[gskey] or ""
+        local bsgsvalid = (bsgsval == "") or (parse_db(bsgsval) ~= nil)
+        local gpx = math.max(2, math.floor((45 - #bsgsval*7)/2))
+        r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FramePadding(), gpx, 3)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x401515FF)
+        if not bsgsvalid then r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x6e1a1aFF) end
+        nav_maybe_focus(_row_i, 6 + num_send_cols + gs)
+        local bsgsc, bsgsv = r.ImGui_InputText(ctx, "##bsgs"..row.b.."_"..row.s.."_"..gs, bsgsval, r.ImGui_InputTextFlags_AutoSelectAll())
+        nav_check_arrows(_row_i, 6 + num_send_cols + gs)
+        if not bsgsvalid then r.ImGui_PopStyleColor(ctx) end
+        r.ImGui_PopStyleColor(ctx)  -- base red
+        r.ImGui_PopStyleVar(ctx)
+        if bsgsc then push_undo_debounced(); bsend.folder_sends[gskey] = bsgsv ~= "" and bsgsv or nil end
+      end
+      goto continue
+    end
+
+
+    -- ── Global send group header row (when opt_global_routing=="add_group") ──
+    if is_globalgroup_row then
+      local gg_color = to_imgui_color(opt_global_group_color, 255)
+      if not global_sends.gg_sc  then global_sends.gg_sc  = {} end
+      r.ImGui_TableNextRow(ctx)
+      local nav_row_hl = nav_state.current and nav_state.current.row_i == _row_i
+      if nav_row_hl then
+        r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_RowBg1(), 0x2a4a6a22)
+      end
+      r.ImGui_TableSetColumnIndex(ctx, 1)
+      local ggselc, ggselv = r.ImGui_Checkbox(ctx, "##ggsel", global_sends.gg_sel or false)
+      if ggselc then global_sends.gg_sel = ggselv end
+      -- Col 0: master/bus wire stub + GG badge (same structure as a group row)
+      r.ImGui_TableSetColumnIndex(ctx, 0)
+      do
+        local base_x, base_y = r.ImGui_GetCursorScreenPos(ctx)
+        local content_x0 = base_x + COL0_GAP
+        local y0c, y1c = base_y, base_y + row_h
+        local ymidc = (y0c + y1c) / 2
+        -- Master/bus stub: only when the global group itself routes to master
+        local gr_rt = opt_global_group_route or 0
+        if gr_rt == 0 then
+          r.ImGui_DrawList_AddLine(draw_list, base_x, ymidc, content_x0, ymidc, gg_color, 1.5)
+        end
+        -- Tree connectors from any parent group_range entries
+        draw_connectors(_row_i, row_depth, content_x0, y0c, y1c)
+        r.ImGui_SetCursorPosX(ctx, r.ImGui_GetCursorPosX(ctx) + COL0_GAP)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(),        0x000000FF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), 0x000000FF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonActive(),  0x000000FF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),   0xFFFFFFFF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Border(), gg_color)
+        r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FrameBorderSize(), 2)
+        r.ImGui_Button(ctx, "GG##ggnum", col0_base, 0)
+        r.ImGui_PopStyleVar(ctx)
+        r.ImGui_PopStyleColor(ctx, 5)
+      end
+      -- Col 2: global group name
+      r.ImGui_TableSetColumnIndex(ctx, 2)
+      r.ImGui_SetNextItemWidth(ctx, -1)
+      do
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), nav_row_hl and 0x2a4a6a55 or 0x1e1e1eFF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xBB88FFFF)
+        if nav_row_hl then
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Border(), 0xFFFFFFFFFF)
+          r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FrameBorderSize(), 1.5)
+        end
+        r.ImGui_InputText(ctx, "##ggname", opt_global_group_name or "Global Sends", r.ImGui_InputTextFlags_ReadOnly())
+        if nav_row_hl then r.ImGui_PopStyleColor(ctx, 1); r.ImGui_PopStyleVar(ctx) end
+        r.ImGui_PopStyleColor(ctx, 2)
+      end
+      -- Col 3: routing label
+      r.ImGui_TableSetColumnIndex(ctx, 3)
+      r.ImGui_SetNextItemWidth(ctx, -1)
+      do
+        local gr_rt = opt_global_group_route or 0
+        local gg_rt_str, gg_rt_col
+        if gr_rt < 0 and buses[-gr_rt] then
+          gg_rt_str = "\xE2\x86\x92 " .. (buses[-gr_rt].name ~= "" and buses[-gr_rt].name or "Bus "..(-gr_rt))
+          gg_rt_col = 0xFF8888FF
+        else
+          gg_rt_str = "\xE2\x86\x92 Master"
+          gg_rt_col = 0x888888FF
+        end
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x1e1e1eFF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), gg_rt_col)
+        r.ImGui_InputText(ctx, "##ggrt", gg_rt_str, r.ImGui_InputTextFlags_ReadOnly())
+        r.ImGui_PopStyleColor(ctx, 2)
+      end
+      -- Col 5: global group pan
+      r.ImGui_TableSetColumnIndex(ctx, 5)
+      do local c,v=pan_field(_row_i,opt_global_group_pan or "C","##ggpan")
+        if c then push_undo_debounced();opt_global_group_pan=v end end
+      -- Col 6: SC (no SC for the group folder itself)
+      r.ImGui_TableSetColumnIndex(ctx, 6)
+      sc_btn(global_sends.gg_sc,"SC##scbtngg",function()
+        pending_sc_popup={is_group=false,idx=0,row_i=_row_i,row_type="globalgroup",multi=false,
+          targets={{is_group=false,idx=0,row_type="globalgroup"}}}
+        sc_search_buf="";r.ImGui_OpenPopup(ctx,"##sc_popup") end)
+      -- Greyed send cols (needed so nav_state.focus_req targeting these cols is consumed)
+      for ci = 1, num_send_cols do
+        r.ImGui_TableSetColumnIndex(ctx, 6 + ci)
+        r.ImGui_SetNextItemWidth(ctx, -1)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x1e1e1eFF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),    0x333333FF)
+        nav_maybe_focus(_row_i, 6 + ci)
+        r.ImGui_InputText(ctx, "##ggsnd"..ci, "", r.ImGui_InputTextFlags_AutoSelectAll())
+        nav_check_arrows(_row_i, 6 + ci)
+        r.ImGui_PopStyleColor(ctx, 2)
+      end
+      for gs = 1, num_gs do
+        r.ImGui_TableSetColumnIndex(ctx, 6 + num_send_cols + gs)
+        r.ImGui_SetNextItemWidth(ctx, -1)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x1e1e1eFF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),    0x333333FF)
+        nav_maybe_focus(_row_i, 6 + num_send_cols + gs)
+        r.ImGui_InputText(ctx, "##gggsnd"..gs, "", r.ImGui_InputTextFlags_AutoSelectAll())
+        nav_check_arrows(_row_i, 6 + num_send_cols + gs)
+        r.ImGui_PopStyleColor(ctx, 2)
+      end
+      goto continue
+    end
+
+    -- ── Global send row ───────────────────────────────────────────────────
+    if is_globalsend_row then
+      local gs_idx = gs_row_idx
+      local gs_data = global_sends[gs_idx]
+      if not gs_data then goto continue end
+      if not gs_data.folder_sends then gs_data.folder_sends = {} end
+      local gs_color = to_imgui_color(gs_data.color_packed or 0x888888, 255)
+      r.ImGui_TableNextRow(ctx)
+      local nav_row_hl = nav_state.current and nav_state.current.row_i == _row_i
+      if nav_row_hl then
+        r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_RowBg1(), 0x2a4a6a22)
+      end
+      r.ImGui_TableSetColumnIndex(ctx, 1)
+      local gsselc, gsselv = r.ImGui_Checkbox(ctx, "##gssel"..gs_idx, gs_data.selected or false)
+      if gsselc then gs_data.selected = gsselv end
+      -- Col 0: conditional master-wire stub + tree connectors + GS badge
+      r.ImGui_TableSetColumnIndex(ctx, 0)
+      do
+        local base_x, base_y = r.ImGui_GetCursorScreenPos(ctx)
+        local content_x0 = base_x + COL0_GAP
+        local y0, y1 = base_y, base_y + row_h
+        local ymid = (y0 + y1) / 2
+        -- Master stub: only when routing directly to master (not add_group or to_bus)
+        if opt_global_routing == "to_master" then
+          r.ImGui_DrawList_AddLine(draw_list, base_x, ymid, content_x0, ymid, gs_color, 1.5)
+        end
+        -- Tree connectors from globalgroup parent (active when add_group is set)
+        draw_connectors(_row_i, row_depth, content_x0, y0, y1)
+        r.ImGui_SetCursorPosX(ctx, r.ImGui_GetCursorPosX(ctx) + row_depth * col0_base + COL0_GAP)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(),        0x000000FF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), 0x000000FF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonActive(),  0x000000FF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),   0xFFFFFFFF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Border(), gs_color)
+        r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FrameBorderSize(), 2)
+        r.ImGui_Button(ctx, "GS##gsnum"..gs_idx, col0_base, 0)
+        r.ImGui_PopStyleVar(ctx)
+        r.ImGui_PopStyleColor(ctx, 5)
+      end
+      -- Col 2: global send name (read-only)
+      r.ImGui_TableSetColumnIndex(ctx, 2)
+      r.ImGui_SetNextItemWidth(ctx, -1)
+      do
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), nav_row_hl and 0x2a4a6a55 or 0x1e1e1eFF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xBB88FFFF)
+        if nav_row_hl then
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Border(), 0xFFFFFFFFFF)
+          r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FrameBorderSize(), 1.5)
+        end
+        r.ImGui_InputText(ctx, "##gsname"..gs_idx, gs_data.name or "", r.ImGui_InputTextFlags_ReadOnly())
+        if nav_row_hl then r.ImGui_PopStyleColor(ctx, 1); r.ImGui_PopStyleVar(ctx) end
+        r.ImGui_PopStyleColor(ctx, 2)
+      end
+      -- Col 3: routing label
+      r.ImGui_TableSetColumnIndex(ctx, 3)
+      r.ImGui_SetNextItemWidth(ctx, -1)
+      do
+        local gs_rt_str
+        if opt_global_routing == "add_group" then
+          -- Global sends route INTO the group folder; show the group name as destination
+          gs_rt_str = "\xE2\x86\x92 " .. (opt_global_group_name ~= "" and opt_global_group_name or "Global Sends")
+        elseif opt_global_routing == "to_bus" and opt_global_bus_route ~= 0 then
+          local bi = -opt_global_bus_route
+          gs_rt_str = "\xE2\x86\x92 " .. (buses[bi] and buses[bi].name ~= "" and buses[bi].name or "Bus "..bi)
+        else
+          gs_rt_str = "\xE2\x86\x92 Master"
+        end
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x1e1e1eFF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xBB88FFFF)
+        r.ImGui_InputText(ctx, "##gsrt"..gs_idx, gs_rt_str, r.ImGui_InputTextFlags_ReadOnly())
+        r.ImGui_PopStyleColor(ctx, 2)
+      end
+      -- Col 5: global send pan
+      r.ImGui_TableSetColumnIndex(ctx, 5)
+      do if not gs_data.pan_str then gs_data.pan_str="C" end
+        local c,v=pan_field(_row_i,gs_data.pan_str,"##gspan"..gs_idx)
+        if c then push_undo_debounced();gs_data.pan_str=v end end
+      -- SC button
+      r.ImGui_TableSetColumnIndex(ctx, 6)
+      if not global_sends[gs_idx].sc_dests then global_sends[gs_idx].sc_dests={} end
+      sc_btn(global_sends[gs_idx].sc_dests,"SC##scbtngs"..gs_idx,function()
+        pending_sc_popup={is_group=false,idx=gs_idx,row_i=_row_i,row_type="globalsend",multi=false,
+          targets={{is_group=false,idx=gs_idx,row_type="globalsend"}}}
+        sc_search_buf="";r.ImGui_OpenPopup(ctx,"##sc_popup") end)
+      -- Send cols: all greyed
+      for ci = 1, num_send_cols do
+        r.ImGui_TableSetColumnIndex(ctx, 6 + ci)
+        r.ImGui_SetNextItemWidth(ctx, -1)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x1e1e1eFF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0x333333FF)
+        nav_maybe_focus(_row_i, 6 + ci)
+        r.ImGui_InputText(ctx, "##gss"..gs_idx.."_"..ci, "", r.ImGui_InputTextFlags_AutoSelectAll())
+        nav_check_arrows(_row_i, 6 + ci)
+        r.ImGui_PopStyleColor(ctx, 2)
+      end
+      -- Global send cols: editable except own column
+      for gs = 1, num_gs do
+        r.ImGui_TableSetColumnIndex(ctx, 6 + num_send_cols + gs)
+        r.ImGui_SetNextItemWidth(ctx, -1)
+        if nav_state.current and nav_state.current.col == 6 + num_send_cols + gs then
+          local bg_col = (nav_state.current.row_i == _row_i) and 0x2a4a6a55 or 0x2a4a6a22
+          r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_CellBg(), bg_col)
+        end
+        local gskey = "gs:"..gs
+        if gs == gs_idx then
+          -- Own global send column: greyed (can't send to itself)
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x1e1e1eFF)
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0x333333FF)
+          nav_maybe_focus(_row_i, 6 + num_send_cols + gs)
+          r.ImGui_InputText(ctx, "##gssl"..gs_idx.."_"..gs, "", r.ImGui_InputTextFlags_AutoSelectAll())
+          nav_check_arrows(_row_i, 6 + num_send_cols + gs)
+          r.ImGui_PopStyleColor(ctx, 2)
+        else
+          local gsgsval = gs_data.folder_sends[gskey] or ""
+          local gsgsvalid = (gsgsval == "") or (parse_db(gsgsval) ~= nil)
+          local gpx = math.max(2, math.floor((45 - #gsgsval*7)/2))
+          r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FramePadding(), gpx, 3)
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x251540FF)
+          if not gsgsvalid then r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x6e1a1aFF) end
+          nav_maybe_focus(_row_i, 6 + num_send_cols + gs)
+          local gsgsc, gsgsv = r.ImGui_InputText(ctx, "##gsgs"..gs_idx.."_"..gs, gsgsval, r.ImGui_InputTextFlags_AutoSelectAll())
+          nav_check_arrows(_row_i, 6 + num_send_cols + gs)
+          if not gsgsvalid then r.ImGui_PopStyleColor(ctx) end
+          r.ImGui_PopStyleColor(ctx)  -- base violet
+          r.ImGui_PopStyleVar(ctx)
+          if gsgsc then push_undo_debounced(); gs_data.folder_sends[gskey] = gsgsv ~= "" and gsgsv or nil end
+        end
+      end
+      goto continue
+    end
+
     -- Guard: is_stereo only for real tracks
     local is_stereo_top    = (not is_group_row) and (t and t.stereo or false)
     local is_stereo_bottom = (not is_group_row) and (i and i > 1) and (tracks[i-1] and tracks[i-1].stereo or false)
-
       r.ImGui_TableNextRow(ctx)
+      local nav_row_hl = nav_state.current and nav_state.current.row_i == _row_i
+      if nav_row_hl then
+        r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_RowBg1(), 0x2a4a6a22)
+      end
 
       -- Col 0: track number / group color swatch
       r.ImGui_TableSetColumnIndex(ctx, 0)
       do
+        -- Draw colored tree-connector lines (group color) before the badge/indent
+        local base_x, base_y = r.ImGui_GetCursorScreenPos(ctx)
+        local content_x0 = base_x + COL0_GAP
+        local y0, y1   = base_y, base_y + row_h
+        local ymid     = (y0 + y1) / 2
+        draw_connectors(_row_i, row_depth, content_x0, y0, y1)
+        -- Root-level (depth 0) items routed to Master get a short connector
+        -- stub off the left edge of the panel.
+        if row_depth == 0 then
+          local stub_color = nil
+          if is_group_row then
+            local grt = groups[g_row].routes_to or 0
+            if grt == 0 then
+              local gr2 = group_range[g_row]
+              stub_color = gr2 and gr2.color
+            end
+          elseif not is_bus_row then
+            stub_color = 0x666666FF  -- unassigned track -> master
+          end
+          if stub_color then
+            r.ImGui_DrawList_AddLine(draw_list, base_x, ymid, content_x0, ymid, stub_color, 1.5)
+          end
+        end
         local indent_w = row_depth * col0_base
-        if indent_w > 0 then r.ImGui_SetCursorPosX(ctx, r.ImGui_GetCursorPosX(ctx) + indent_w) end
+        r.ImGui_SetCursorPosX(ctx, r.ImGui_GetCursorPosX(ctx) + indent_w + COL0_GAP)
         if is_group_row then
           local cp = parent_use_track_color and groups[g_row].color_packed or parent_color_packed
           local ic = to_imgui_color(cp, 255)
-          local rr2,gg2,bb2 = unpack_color(cp)
-          local bright2 = (rr2*299 + gg2*587 + bb2*114) / 1000
-          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(),        ic)
-          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), ic)
-          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonActive(),  ic)
-          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), bright2 > 140 and 0x000000FF or 0xFFFFFFFF)
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(),        0x000000FF)
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), 0x000000FF)
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonActive(),  0x000000FF)
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),   0xFFFFFFFF)
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Border(), ic)
+          r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FrameBorderSize(), 2)
           r.ImGui_Button(ctx, tostring(g_row).."##gnum"..g_row, col0_base, 0)
-          r.ImGui_PopStyleColor(ctx, 4)
+          r.ImGui_PopStyleVar(ctx)
+          r.ImGui_PopStyleColor(ctx, 5)
         else
           local disp_cpacked = (t.group ~= NO_GROUP) and groups[t.group].color_packed or 0x444444
           local num_col = to_imgui_color(disp_cpacked, 255)
@@ -6793,12 +7918,23 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
       r.ImGui_TableSetColumnIndex(ctx, 2)
       r.ImGui_SetNextItemWidth(ctx, -1)
       if is_group_row then
-        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x1e1e1eFF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), nav_row_hl and 0x2a4a6a55 or 0x1e1e1eFF)
         r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),    0x88FF88FF)
+        if nav_row_hl then
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Border(), 0xFFFFFFFFFF)
+          r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FrameBorderSize(), 1.5)
+        end
         r.ImGui_InputText(ctx, "##gname_ro"..g_row, groups[g_row].name, r.ImGui_InputTextFlags_ReadOnly())
+        if nav_row_hl then
+          r.ImGui_PopStyleColor(ctx, 1)
+          r.ImGui_PopStyleVar(ctx)
+        end
         r.ImGui_PopStyleColor(ctx, 2)
       else
-      local is_send_focused  = focused_track_send and focused_track_send.i == i
+      if nav_row_hl then
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x2a4a6a55)
+      end
+      local is_send_focused  = (focused_track_send and focused_track_send.i == i) or nav_row_hl
       if is_send_focused then
         r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Border(), 0xFFFFFFFFFF)
         r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FrameBorderSize(), 1.5)
@@ -6808,6 +7944,9 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
       if is_send_focused then
         r.ImGui_PopStyleColor(ctx, 1)
         r.ImGui_PopStyleVar(ctx)
+      end
+      if nav_row_hl then
+        r.ImGui_PopStyleColor(ctx, 1)
       end
       if name_changed then
         rename_track_buf[i] = new_name
@@ -6833,10 +7972,10 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
         r.ImGui_InputText(ctx, "##grt_ro"..g_row, rt_str, r.ImGui_InputTextFlags_ReadOnly())
         r.ImGui_PopStyleColor(ctx, 2)
       else
-      local preview = t.group == NO_GROUP and "-- none --" or groups[t.group].name
+      local preview = t.group == NO_GROUP and "Master" or groups[t.group].name
       r.ImGui_SetNextWindowSizeConstraints(ctx, 0, 0, math.huge, 16 * 22)
       if r.ImGui_BeginCombo(ctx, "##grp"..i, preview) then
-        if r.ImGui_Selectable(ctx, "-- none --", t.group == NO_GROUP) then
+        if r.ImGui_Selectable(ctx, "Master", t.group == NO_GROUP) then
           push_undo()
           if t.selected then
             for ti2, st in ipairs(tracks) do
@@ -6886,6 +8025,10 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
       -- Col 5: pan text field (editable for both group rows and track rows)
       local pan_locked = (not is_group_row) and (t and t.stereo or false or (i and i > 1 and (tracks[i-1].stereo or false)))
       r.ImGui_TableSetColumnIndex(ctx, 5)
+      if nav_state.current and nav_state.current.col == 5 then
+        local bg_col = (nav_state.current.row_i == _row_i) and 0x2a4a6a55 or 0x2a4a6a22
+        r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_CellBg(), bg_col)
+      end
       r.ImGui_SetNextItemWidth(ctx, -1)
       if is_group_row then
         -- Group row pan: editable, writes to groups[g_row].pan_str
@@ -7006,6 +8149,10 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
       local is_stereo_pair_bottom = (not is_group_row) and (i and i > 1) and (tracks[i-1] and tracks[i-1].stereo or false)
       for ci, sc in ipairs(active_sc) do
         r.ImGui_TableSetColumnIndex(ctx, 6 + ci)
+        if nav_state.current and nav_state.current.col == 6 + ci then
+          local bg_col = (nav_state.current.row_i == _row_i) and 0x2a4a6a55 or 0x2a4a6a22
+          r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_CellBg(), bg_col)
+        end
         r.ImGui_SetNextItemWidth(ctx, -1)
         if is_group_row then
           -- Group row: editable send field writing to groups[g_row].folder_sends
@@ -7015,8 +8162,9 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
           local gsend_valid = (gsend_cur == "") or (parse_db(gsend_cur) ~= nil)
           local gsp = math.max(2, math.floor((45 - #gsend_cur*7)/2))
           r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FramePadding(), gsp, 3)
-          -- Grey out own group sends (feedback loop), green for all others
-          local is_own_send = (sc.type ~= "bus") and (sc.g == g_row)
+          -- Grey out: own send, sibling/descendant/unrelated group sends (feedback
+          -- loop / not applicable). Only ancestor group sends and bus sends are active.
+          local is_own_send = (sc.type ~= "bus") and not is_group_descendant(g_row, sc.g)
           local send_col = is_own_send and 0x1e1e1eFF or 0x0d3015FF
           local send_text_col = is_own_send and 0x333333FF or nil
           r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), send_col)
@@ -7038,7 +8186,7 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
               focused_track_send_next = { g = sc.g, s = sc.s, i = nil, grp_row = g_row }
             end
           end
-          if gsc2 then push_undo_debounced(); groups[g_row].folder_sends[skey_g] = gsv2 end
+          if gsc2 and not is_own_send then push_undo_debounced(); groups[g_row].folder_sends[skey_g] = gsv2 end
         else
         local col_active
         if sc.type == "bus" then
@@ -7071,7 +8219,7 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
           r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x1e1e1eFF)
           r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),    0x333333FF)
           nav_maybe_focus(_row_i, 6 + ci)
-          r.ImGui_InputText(ctx, "##send"..i.."_"..ci, "", r.ImGui_InputTextFlags_ReadOnly())
+          r.ImGui_InputText(ctx, "##send"..i.."_"..ci, "", r.ImGui_InputTextFlags_AutoSelectAll())
           nav_check_arrows(_row_i, 6 + ci)
           r.ImGui_PopStyleColor(ctx, 2)
         else
@@ -7143,10 +8291,16 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
       for gs = 1, num_gs do
         r.ImGui_TableSetColumnIndex(ctx, 6 + num_send_cols + gs)
         r.ImGui_SetNextItemWidth(ctx, -1)
+        if nav_state.current and nav_state.current.col == 6 + num_send_cols + gs then
+          local bg_col = (nav_state.current.row_i == _row_i) and 0x2a4a6a55 or 0x2a4a6a22
+          r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_CellBg(), bg_col)
+        end
         if is_stereo_pair_bottom then
           r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x1e1e1eFF)
           r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),    0x333333FF)
+          nav_maybe_focus(_row_i, 6 + num_send_cols + gs)
           r.ImGui_InputText(ctx, "##gsend"..i.."_"..gs, "", r.ImGui_InputTextFlags_ReadOnly())
+          nav_check_arrows(_row_i, 6 + num_send_cols + gs)
           r.ImGui_PopStyleColor(ctx, 2)
         elseif is_group_row then
           if not groups[g_row].folder_sends then groups[g_row].folder_sends = {} end
@@ -7157,7 +8311,9 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
           r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FramePadding(), gpx_g, 3)
           r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x0d3015FF)
           if not gsvalid_g then r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x6e1a1aFF) end
+          nav_maybe_focus(_row_i, 6 + num_send_cols + gs)
           local gsc_g, gsv_g = r.ImGui_InputText(ctx, "##ggsend"..g_row.."_"..gs, gsval_g, r.ImGui_InputTextFlags_AutoSelectAll())
+          nav_check_arrows(_row_i, 6 + num_send_cols + gs)
           if not gsvalid_g then r.ImGui_PopStyleColor(ctx) end
           r.ImGui_PopStyleColor(ctx)
           r.ImGui_PopStyleVar(ctx)
@@ -7174,7 +8330,9 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
           local gpx = math.max(2, math.floor((gfw - gtw) / 2))
           r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FramePadding(), gpx, 3)
           if not gsvalid then r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x6e1a1aFF) end
+          nav_maybe_focus(_row_i, 6 + num_send_cols + gs)
           local gsch, gsv2 = r.ImGui_InputText(ctx, "##gsend"..i.."_"..gs, gsval, r.ImGui_InputTextFlags_AutoSelectAll())
+          nav_check_arrows(_row_i, 6 + num_send_cols + gs)
           if not gsvalid then r.ImGui_PopStyleColor(ctx) end
           r.ImGui_PopStyleVar(ctx)
           if r.ImGui_IsItemFocused(ctx) then
@@ -7251,15 +8409,41 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
         local psc      = pending_sc_popup
         r.ImGui_Dummy(ctx, 244, 0)  -- enforce min content width (260 - ~16 padding) from frame 1
         local sc_list
-        if psc.is_group then
+        if psc.row_type == "bus" then
+          if not buses[psc.idx].sc_dests then buses[psc.idx].sc_dests = {} end
+          sc_list = buses[psc.idx].sc_dests
+        elseif psc.row_type == "bussend" then
+          local bs2 = buses[psc.bus_idx] and buses[psc.bus_idx].sends[psc.idx]
+          if bs2 then if not bs2.sc_dests then bs2.sc_dests = {} end; sc_list = bs2.sc_dests end
+        elseif psc.row_type == "globalsend" then
+          if not global_sends[psc.idx].sc_dests then global_sends[psc.idx].sc_dests = {} end
+          sc_list = global_sends[psc.idx].sc_dests
+        elseif psc.row_type == "globalgroup" then
+          if not global_sends.gg_sc then global_sends.gg_sc = {} end
+          sc_list = global_sends.gg_sc
+        elseif psc.is_group then
           if not groups[psc.idx].sc_dests then groups[psc.idx].sc_dests = {} end
           sc_list = groups[psc.idx].sc_dests
         else
           if not tracks[psc.idx].sc_dests then tracks[psc.idx].sc_dests = {} end
           sc_list = tracks[psc.idx].sc_dests
         end
-        local src_name = psc.is_group and (groups[psc.idx] and groups[psc.idx].name or "Group")
-                                      or  (tracks[psc.idx] and tracks[psc.idx].name or "Track")
+        local src_name
+        if psc.row_type == "bus" then
+          src_name = buses[psc.idx] and buses[psc.idx].name ~= "" and buses[psc.idx].name or ("Bus "..psc.idx)
+        elseif psc.row_type == "bussend" then
+          local bsn2 = buses[psc.bus_idx] and buses[psc.bus_idx].sends[psc.idx]
+          src_name = bsn2 and bsn2.name ~= "" and bsn2.name or ("Bus "..psc.bus_idx.." S"..psc.idx)
+        elseif psc.row_type == "globalsend" then
+          local gsnm = global_sends[psc.idx]
+          src_name = gsnm and gsnm.name ~= "" and gsnm.name or ("GS "..psc.idx)
+        elseif psc.row_type == "globalgroup" then
+          src_name = opt_global_group_name ~= "" and opt_global_group_name or "Global Sends"
+        elseif psc.is_group then
+          src_name = groups[psc.idx] and groups[psc.idx].name or "Group"
+        else
+          src_name = tracks[psc.idx] and tracks[psc.idx].name or "Track"
+        end
         r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xAAFFAAFF)
         if psc.multi and psc.targets and #psc.targets > 1 then
           local hnames = {}
@@ -7475,7 +8659,7 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
         end
         -- Buses
         if NUM_BUSES > 0 then
-          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xFF8888FF)
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xFF6666FF)
           r.ImGui_Text(ctx, " Buses")
           r.ImGui_PopStyleColor(ctx)
           for b2 = 1, NUM_BUSES do
@@ -7508,7 +8692,7 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
           if buses[b2] and #(buses[b2].sends or {}) > 0 then has_bus_sends = true; break end
         end
         if has_bus_sends then
-          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xFF8888FF)
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xFF6666FF)
           r.ImGui_Text(ctx, " Bus Sends")
           r.ImGui_PopStyleColor(ctx)
           for b2 = 1, NUM_BUSES do
@@ -7667,6 +8851,7 @@ local function draw_track_buttons(ctx, active_sc, num_gs, avail_h)
           push_undo()
           apply_all_sends_value(val, sc)
           apply_all_group_row_sends(val, sc)
+          apply_all_bus_row_sends(val, sc)
         end
       end,
     }
@@ -7681,6 +8866,7 @@ local function draw_track_buttons(ctx, active_sc, num_gs, avail_h)
         push_undo()
         apply_all_sends_value("", sc)
         apply_all_group_row_sends("", sc)
+        apply_all_bus_row_sends("", sc)
       end, true)
   end
   r.ImGui_PopStyleColor(ctx, 2)
@@ -7828,7 +9014,7 @@ local function draw_track_buttons(ctx, active_sc, num_gs, avail_h)
       if #sa_cols > 0 then
         local tfl = r.ImGui_TableFlags_BordersOuter() | r.ImGui_TableFlags_BordersInnerV()
                   | r.ImGui_TableFlags_BordersInnerH() | r.ImGui_TableFlags_ScrollX()
-        if r.ImGui_BeginTable(ctx, "##safilter", #sa_cols+1, tfl, 0, 80) then
+        if r.ImGui_BeginTable(ctx, "##safilter", #sa_cols+1, tfl, 0, 100) then
           r.ImGui_TableSetupScrollFreeze(ctx, 1, 1)
           r.ImGui_TableSetupColumn(ctx, "", r.ImGui_TableColumnFlags_WidthFixed(), 52)
           for _, col in ipairs(sa_cols) do
@@ -7848,6 +9034,8 @@ local function draw_track_buttons(ctx, active_sc, num_gs, avail_h)
           r.ImGui_Text(ctx, "Tracks")
           for ci, col in ipairs(sa_cols) do
             r.ImGui_TableSetColumnIndex(ctx, ci)
+            local cw0 = r.ImGui_GetContentRegionAvail(ctx)
+            r.ImGui_SetCursorPosX(ctx, r.ImGui_GetCursorPosX(ctx) + math.max(0,(cw0-15)/2))
             local cur = sa_track[col.key] ~= false
             local chg, nv = r.ImGui_Checkbox(ctx, "##sat"..ci, cur)
             if chg then sa_track[col.key] = nv end
@@ -7857,14 +9045,32 @@ local function draw_track_buttons(ctx, active_sc, num_gs, avail_h)
           r.ImGui_Text(ctx, "Groups")
           for ci, col in ipairs(sa_cols) do
             r.ImGui_TableSetColumnIndex(ctx, ci)
+            local cw0 = r.ImGui_GetContentRegionAvail(ctx)
+            r.ImGui_SetCursorPosX(ctx, r.ImGui_GetCursorPosX(ctx) + math.max(0,(cw0-15)/2))
             local cur = sa_group[col.key] ~= false
             local chg, nv = r.ImGui_Checkbox(ctx, "##sag"..ci, cur)
             if chg then sa_group[col.key] = nv end
           end
+          r.ImGui_TableNextRow(ctx)
+          r.ImGui_TableSetColumnIndex(ctx, 0)
+          r.ImGui_Text(ctx, "Busses")
+          for ci, col in ipairs(sa_cols) do
+            r.ImGui_TableSetColumnIndex(ctx, ci)
+            -- Busses can't send to group-send columns (key starts with "g")
+            if col.key:match("^g%d") then
+              sa_bus[col.key] = false
+            else
+              local cw0 = r.ImGui_GetContentRegionAvail(ctx)
+              r.ImGui_SetCursorPosX(ctx, r.ImGui_GetCursorPosX(ctx) + math.max(0,(cw0-15)/2))
+              local cur = sa_bus[col.key] ~= false
+              local chg, nv = r.ImGui_Checkbox(ctx, "##sabus"..ci, cur)
+              if chg then sa_bus[col.key] = nv end
+            end
+          end
           r.ImGui_EndTable(ctx)
         end
         -- Helper: build select buttons for one sa table
-        local function sa_sel_row(tbl, row_id)
+        local function sa_sel_row(tbl, row_id, disabled_group)
           local ctrl = r.ImGui_IsKeyDown(ctx, r.ImGui_Key_LeftCtrl())
                      or r.ImGui_IsKeyDown(ctx, r.ImGui_Key_RightCtrl())
           if r.ImGui_Button(ctx, "All##sa_all"..row_id, 0, 0) then
@@ -7875,16 +9081,24 @@ local function draw_track_buttons(ctx, active_sc, num_gs, avail_h)
             for _, col in ipairs(sa_cols) do tbl[col.key] = false end
           end
           r.ImGui_SameLine(ctx, 0, 4)
-          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0x88FF88FF)
-          if r.ImGui_Button(ctx, "Group##sa_grp"..row_id, 0, 0) then
-            if not ctrl then for _, col in ipairs(sa_cols) do tbl[col.key]=false end end
-            for _, sc in ipairs(active_sc_cache) do
-              if sc.type ~= "bus" then tbl[sa_key(sc)]=true end
+          if disabled_group then
+            r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),          0x444444FF)
+            r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(),        0x1e1e1eFF)
+            r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), 0x1e1e1eFF)
+            r.ImGui_Button(ctx, "Group##sa_grp"..row_id, 0, 0)
+            r.ImGui_PopStyleColor(ctx, 3)
+          else
+            r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0x88FF88FF)
+            if r.ImGui_Button(ctx, "Group##sa_grp"..row_id, 0, 0) then
+              if not ctrl then for _, col in ipairs(sa_cols) do tbl[col.key]=false end end
+              for _, sc in ipairs(active_sc_cache) do
+                if sc.type ~= "bus" then tbl[sa_key(sc)]=true end
+              end
             end
+            r.ImGui_PopStyleColor(ctx)
           end
-          r.ImGui_PopStyleColor(ctx)
           r.ImGui_SameLine(ctx, 0, 4)
-          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xFF8888FF)
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xFF6666FF)
           if r.ImGui_Button(ctx, "Bus##sa_bus"..row_id, 0, 0) then
             if not ctrl then for _, col in ipairs(sa_cols) do tbl[col.key]=false end end
             for _, sc in ipairs(active_sc_cache) do
@@ -7900,22 +9114,28 @@ local function draw_track_buttons(ctx, active_sc, num_gs, avail_h)
           end
           r.ImGui_PopStyleColor(ctx)
         end
+        local sa_lw = 56
         r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xCCCCCCFF)
         r.ImGui_Text(ctx, "Tracks:")
         r.ImGui_PopStyleColor(ctx)
-        r.ImGui_SameLine(ctx, 0, 6)
+        r.ImGui_SameLine(ctx, sa_lw, 0)
         sa_sel_row(sa_track, "t")
         r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xCCCCCCFF)
         r.ImGui_Text(ctx, "Groups:")
         r.ImGui_PopStyleColor(ctx)
-        r.ImGui_SameLine(ctx, 0, 6)
+        r.ImGui_SameLine(ctx, sa_lw, 0)
         sa_sel_row(sa_group, "g")
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xCCCCCCFF)
+        r.ImGui_Text(ctx, "Busses:")
+        r.ImGui_PopStyleColor(ctx)
+        r.ImGui_SameLine(ctx, sa_lw, 0)
+        sa_sel_row(sa_bus, "b", true)
       end
       r.ImGui_Spacing(ctx)
     end
     if mp and mp.input_label then
       r.ImGui_Text(ctx, mp.input_label)
-      r.ImGui_SameLine(ctx, 0, 6)
+      r.ImGui_SameLine(ctx, 56, 0)
       r.ImGui_SetNextItemWidth(ctx, 80)
       local modal_val = mp.input_buf or ""
       local modal_valid = (modal_val == "") or (parse_db(modal_val) ~= nil)
@@ -8293,6 +9513,8 @@ local function draw_gui()
   -- Swap: previous frame's detection becomes this frame's highlight
   focused_track_send      = focused_track_send_next
   focused_track_send_next = nil
+  nav_state.current      = nav_state.next
+  nav_state.next = nil
 
   -- ── Refocus after native dialogs ───────────────────────────────────────────
   if refocus_next_frame then
