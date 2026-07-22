@@ -1,20 +1,16 @@
 -- @description ReaOrganize
 -- @author vazupReaperScripts
--- @version 3.27
+-- @version 3.29
 -- @changelog
---   * Busses and Global Sends in track panel
---   * Dynamic positioning in track panel
+--   * Group Sends added to track list
+--   * Group Send positions
 --   * UI improvements
---   * Design improvements
---   * Track panel navigation improvements
---   * Signal flow tree connectors added
---   * Set/Clr all overhaul
---   * Track panel selection overhaul
+--   * UI fixes
 -- @repository https://github.com/duplobaustein/vazupReaperScripts
 -- @links
 --   GitHub https://github.com/duplobaustein/vazupReaperScripts
 -- @about
---   # ReaOrganize v3.27
+--   # ReaOrganize v3.29
 --   ReaOrganize is a session organizer for REAPER. It lets you design your session's structure, defining groups, track send routing, FX chains, panning and colors — and then executes everything in one click via the RUN button. The core idea is that ReaOrganize works as a blueprint layer on top of your REAPER session. You define how your session should be structured in the script, and RUN builds it.
 --
 --   Basic Workflow
@@ -30,6 +26,12 @@
 --   Lookup the provided manual pdf.
 --
 --   ## Changelog
+--   ### v3.29
+--   * Group Sends added to track list
+--   * Group Send positions
+--   * UI improvements
+--   * UI fixes
+--
 --   ### v3.27
 --   * Busses and Global Sends in track panel
 --   * Dynamic positioning in track panel
@@ -76,7 +78,7 @@ if not r.ImGui_CreateContext then
 end
 
 -- ── Version ───────────────────────────────────────────────────────────────────
-local VERSION = "v3.27"
+local VERSION = "v3.29"
 
 -- ── Constants ─────────────────────────────────────────────────────────────────
 local MAX_GROUPS   = 100
@@ -365,6 +367,8 @@ local function make_snapshot()
   end
   snap.opt_fx_folder          = opt_fx_folder
   snap.opt_sends_at_bottom    = opt_sends_at_bottom
+  snap.opt_sends_folder_top   = opt_sends_folder_top
+  snap.opt_sends_folder_bot   = opt_sends_folder_bot
   snap.opt_send_color_packed  = opt_send_color_packed
   snap.opt_send_use_trk_color = opt_send_use_trk_color
   snap.opt_fx_bypass_tracks   = opt_fx_bypass_tracks
@@ -479,6 +483,8 @@ local function restore_snapshot(snap)
   if snap.master_fx_chain    ~= nil then master_fx_chain    = snap.master_fx_chain    end
   if snap.opt_fx_folder          ~= nil then opt_fx_folder          = snap.opt_fx_folder          end
   if snap.opt_sends_at_bottom    ~= nil then opt_sends_at_bottom    = snap.opt_sends_at_bottom    end
+  if snap.opt_sends_folder_top   ~= nil then opt_sends_folder_top   = snap.opt_sends_folder_top   end
+  if snap.opt_sends_folder_bot   ~= nil then opt_sends_folder_bot   = snap.opt_sends_folder_bot   end
   if snap.opt_send_color_packed  ~= nil then opt_send_color_packed  = snap.opt_send_color_packed  end
   if snap.opt_send_use_trk_color ~= nil then opt_send_use_trk_color = snap.opt_send_use_trk_color end
   if snap.opt_fx_bypass_tracks   ~= nil then opt_fx_bypass_tracks   = snap.opt_fx_bypass_tracks   end
@@ -2356,6 +2362,39 @@ local function run()
         end
       end
     end
+    -- Group send slot tracks → other group send slot tracks
+    -- Key format in folder_sends: "g{g2}_s{s2}" (from sa_key for group-type sends)
+    for g = 1, NUM_GROUPS do
+      if groups[g].sends then
+        for s = 1, #groups[g].sends do
+          local gslot = groups[g].sends[s]
+          if gslot and gslot.folder_sends and send_track_guids[g] and send_track_guids[g][s] then
+            local _, gstr = find_track_by_guid(send_track_guids[g][s])
+            if gstr then
+              for skey, db_str in pairs(gslot.folder_sends) do
+                if db_str and db_str ~= "" then
+                  local vol = parse_db(db_str)
+                  if vol then
+                    local sg2, ss2 = skey:match("^g(%d+)_s(%d+)$")
+                    if sg2 then
+                      local g2, s2 = tonumber(sg2), tonumber(ss2)
+                      if send_track_guids[g2] and send_track_guids[g2][s2] then
+                        local _, st = find_track_by_guid(send_track_guids[g2][s2])
+                        if st then
+                          local sidx = r.CreateTrackSend(gstr, st)
+                          r.SetTrackSendInfo_Value(gstr, 0, sidx, "D_VOL", vol)
+                          r.SetTrackSendInfo_Value(gstr, 0, sidx, "I_SENDMODE", 0)
+                        end
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
   end
 
 
@@ -3146,6 +3185,14 @@ local function build_display_rows()
     end)() then return end  -- skip empty groups
     -- Emit group header
     display_rows[#display_rows+1] = { type="group", g=g, depth=depth }
+    -- For Grp Top: emit send slots right after the header, before tracks
+    if opt_sends_folder_top then
+      for s = 1, #(groups[g].sends or {}) do
+        if groups[g].sends[s] and (groups[g].sends[s].name or "") ~= "" then
+          display_rows[#display_rows+1] = { type="groupsend", g=g, s=s, depth=depth+1 }
+        end
+      end
+    end
     -- Emit assigned tracks
     for _, idx in ipairs(assigned) do
       display_rows[#display_rows+1] = { type="track", idx=idx, depth=depth+1 }
@@ -3153,6 +3200,14 @@ local function build_display_rows()
     -- Emit subgroups
     for _, sg in ipairs(subgroups) do
       emit_group(sg, depth+1)
+    end
+    -- For Grp Bot: emit one row per send slot at the END of its subtree
+    if opt_sends_folder_bot then
+      for s = 1, #(groups[g].sends or {}) do
+        if groups[g].sends[s] and (groups[g].sends[s].name or "") ~= "" then
+          display_rows[#display_rows+1] = { type="groupsend", g=g, s=s, depth=depth+1 }
+        end
+      end
     end
   end
 
@@ -3192,14 +3247,41 @@ local function build_display_rows()
     for k = #block, 1, -1 do table.insert(display_rows, pos, block[k]) end
   end
 
+  -- Group send rows for "At Bot" mode
+  local grpsend_rows = {}
+  if opt_sends_at_bottom then
+    local grpsend_depth = 0
+    if opt_sends_routing == "add_group" then
+      grpsend_rows[#grpsend_rows+1] = { type="groupsendgroup", depth=0 }
+      grpsend_depth = 1
+    end
+    for g2 = 1, NUM_GROUPS do
+      if groups[g2] then
+        -- Only emit groups that appear in display_rows (have tracks)
+        local in_display = false
+        for _, dr in ipairs(display_rows) do
+          if dr.type == "group" and dr.g == g2 then in_display = true; break end
+        end
+        if in_display then
+          for s2 = 1, #(groups[g2].sends or {}) do
+            if groups[g2].sends[s2] and (groups[g2].sends[s2].name or "") ~= "" then
+              grpsend_rows[#grpsend_rows+1] = { type="groupsend", g=g2, s=s2, depth=grpsend_depth }
+            end
+          end
+        end
+      end
+    end
+  end
+
   local bus_rows = build_bus_rows()
   if opt_bus_pos == "top" then
-    -- Top: buses at the very front, global sends at the very end
+    -- Top: buses at the very front, group sends + global sends at the very end
     for k = #bus_rows, 1, -1 do table.insert(display_rows, 1, bus_rows[k]) end
+    for _, gr in ipairs(grpsend_rows) do display_rows[#display_rows+1] = gr end
     for _, gr in ipairs(gs_rows) do display_rows[#display_rows+1] = gr end
   else
-    -- Bottom/bottom_reversed: global sends then buses, both at the absolute end
-    -- (after all groups and tracks, including unassigned ones)
+    -- Bottom: group sends, then global sends, then buses
+    for _, gr in ipairs(grpsend_rows) do display_rows[#display_rows+1] = gr end
     for _, gr in ipairs(gs_rows) do display_rows[#display_rows+1] = gr end
     for _, brow in ipairs(bus_rows) do display_rows[#display_rows+1] = brow end
   end
@@ -3518,7 +3600,7 @@ local function apply_all_group_row_sends(val, scope_all)
   for g2 = 1, NUM_GROUPS do
     if groups[g2].folder_sends and (scope_all ~= false or groups[g2].selected) then
       for g3 = 1, NUM_GROUPS do
-        if groups[g3] then
+        if groups[g3] and is_group_descendant(g2, g3) then
           for s3 = 1, #(groups[g3].sends or {}) do
             if sa_group["g"..g3.."_s"..s3] ~= false then
               groups[g2].folder_sends[g3..":"..s3] = val ~= "" and val or nil
@@ -5996,6 +6078,7 @@ local function draw_options_panel(ctx, groups_w)
             opt_sends_folder_top = (lbl == "Grp Top")
             opt_sends_folder_bot = (lbl == "Grp Bot")
             opt_sends_at_bottom  = (lbl == "At Bot")
+            display_rows_dirty   = true
           end
           if sel then r.ImGui_SetItemDefaultFocus(ctx) end
         end
@@ -6844,12 +6927,14 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
     local group_range = {}
     for ri, drow in ipairs(display_rows) do
       if (drow.type == "group" and groups[drow.g]) or (drow.type == "bus" and buses[drow.b])
-        or drow.type == "globalgroup" then
+        or drow.type == "globalgroup" or drow.type == "groupsendgroup" then
         local key   = drow.type == "group" and drow.g
                    or drow.type == "bus"   and ("b"..drow.b)
+                   or drow.type == "groupsendgroup" and "groupsendgroup"
                    or "globalgroup"
         local color = drow.type == "group" and to_imgui_color(groups[drow.g].color_packed, 255)
                    or drow.type == "bus"   and to_imgui_color(bus_use_panel_color and buses[drow.b].color_packed or bus_color_packed, 255)
+                   or drow.type == "groupsendgroup" and to_imgui_color(parent_color_packed, 255)
                    or to_imgui_color(opt_global_group_color, 255)
         local depth = drow.depth or 0
         -- For globalgroup: children are strictly globalsend rows
@@ -6857,6 +6942,12 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
           local ge = ri
           for k = ri + 1, #display_rows do
             if display_rows[k].type == "globalsend" then ge = k else break end
+          end
+          group_range[key] = { start_i=ri, end_i=ge, reversed=false, depth=depth, color=color }
+        elseif drow.type == "groupsendgroup" then
+          local ge = ri
+          for k = ri + 1, #display_rows do
+            if display_rows[k].type == "groupsend" then ge = k else break end
           end
           group_range[key] = { start_i=ri, end_i=ge, reversed=false, depth=depth, color=color }
         -- For bottom_reversed buses: children appear BEFORE the header in the list,
@@ -6880,7 +6971,7 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
             depth    = depth,
             color    = color,
           }
-        elseif drow.type ~= "globalgroup" then
+        elseif drow.type ~= "globalgroup" and drow.type ~= "groupsendgroup" then
           -- Normal forward subtree
           local subtree_end = ri
           for k = ri + 1, #display_rows do
@@ -6950,8 +7041,9 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
 
     -- First/last bus-row index, to insert a half-height spacer between the
     -- bus block and the groups/tracks block.
-    local first_bus_i, last_bus_i = nil, nil
-    local first_gs_i, last_gs_i   = nil, nil
+    local first_bus_i, last_bus_i   = nil, nil
+    local first_gs_i, last_gs_i     = nil, nil
+    local first_grpsend_i           = nil
     for ri, drow in ipairs(display_rows) do
       if drow.type == "bus" or drow.type == "bussend" then
         if not first_bus_i then first_bus_i = ri end
@@ -6960,6 +7052,9 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
       if drow.type == "globalsend" or drow.type == "globalgroup" then
         if not first_gs_i then first_gs_i = ri end
         last_gs_i = ri
+      end
+      if drow.type == "groupsend" or drow.type == "groupsendgroup" then
+        if not first_grpsend_i then first_grpsend_i = ri end
       end
     end
     col0_w = col0_w + COL0_GAP
@@ -7115,6 +7210,13 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
           r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_RowBg0(), 0x666666FF)
           r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_RowBg1(), 0x666666FF)
     end
+    -- Half-height spacer before the group send block (at bottom only)
+    if first_grpsend_i and _row_i == first_grpsend_i and first_grpsend_i > 1
+      and opt_sends_at_bottom then
+      r.ImGui_TableNextRow(ctx, 0, row_h * 0.5)
+          r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_RowBg0(), 0x666666FF)
+          r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_RowBg1(), 0x666666FF)
+    end
     -- Half-height spacer before the global send block
     if first_gs_i and _row_i == first_gs_i and first_gs_i > 1 then
       r.ImGui_TableNextRow(ctx, 0, row_h * 0.5)
@@ -7142,8 +7244,17 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
     local is_bussend_row   = row.type == "bussend"
     local is_globalsend_row = row.type == "globalsend"
     local is_globalgroup_row = row.type == "globalgroup"
+    local is_groupsend_row = row.type == "groupsend"
+    local is_groupsendgroup_row = row.type == "groupsendgroup"
     -- Guard: skip stale globalgroup row if routing changed away from add_group
     if is_globalgroup_row and opt_global_routing ~= "add_group" then
+      display_rows_dirty = true; goto continue
+    end
+    -- Guard: skip stale groupsend/groupsendgroup rows if position changed
+    if is_groupsend_row and not opt_sends_folder_top and not opt_sends_folder_bot and not opt_sends_at_bottom then
+      display_rows_dirty = true; goto continue
+    end
+    if is_groupsendgroup_row and (not opt_sends_at_bottom or opt_sends_routing ~= "add_group") then
       display_rows_dirty = true; goto continue
     end
     local gs_row_idx = is_globalsend_row and row.gs or nil
@@ -7406,6 +7517,185 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
       goto continue
     end
 
+
+
+    -- ── Group send row ────────────────────────────────────────────────────────
+    -- ── Group send row (one per send slot, mirrors bussend architecture) ────
+    if is_groupsend_row then
+      local gs_g = row.g
+      local gs_s = row.s
+      if not groups[gs_g] or not groups[gs_g].sends or not groups[gs_g].sends[gs_s] then goto continue end
+      local gsend = groups[gs_g].sends[gs_s]
+      if not gsend.pan_str      then gsend.pan_str      = "C" end
+      if not gsend.sc_dests     then gsend.sc_dests     = {} end
+      if not gsend.folder_sends then gsend.folder_sends = {} end
+      local gsic = to_imgui_color(gsend.color_packed or groups[gs_g].color_packed, 255)
+      r.ImGui_TableNextRow(ctx)
+      local nav_row_hl = nav_state.current and nav_state.current.row_i == _row_i
+      if nav_row_hl then
+        r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_RowBg1(), 0x2a4a6a22)
+      end
+      -- Col 1: selection checkbox
+      r.ImGui_TableSetColumnIndex(ctx, 1)
+      do local selc, selv = r.ImGui_Checkbox(ctx, "##gsr_sel"..gs_g.."_"..gs_s, gsend.selected or false)
+        if selc then gsend.selected = selv end end
+      -- Col 0: badge + tree connectors (mirrors bussend)
+      r.ImGui_TableSetColumnIndex(ctx, 0)
+      do
+        local bx, by = r.ImGui_GetCursorScreenPos(ctx)
+        local content_x0 = bx + COL0_GAP
+        local y0, y1 = by, by + row_h
+        draw_connectors(_row_i, row_depth, content_x0, y0, y1)
+        r.ImGui_SetCursorPosX(ctx, r.ImGui_GetCursorPosX(ctx) + row_depth * col0_base + COL0_GAP)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(),        0x000000FF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), 0x000000FF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonActive(),  0x000000FF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),          0xFFFFFFFF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Border(),        gsic)
+        r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FrameBorderSize(), 2)
+        r.ImGui_Button(ctx, "GS##gsnum"..gs_g.."_"..gs_s, col0_base, 0)
+        r.ImGui_PopStyleVar(ctx)
+        r.ImGui_PopStyleColor(ctx, 5)
+      end
+      -- Col 2: send slot name (read-only)
+      r.ImGui_TableSetColumnIndex(ctx, 2)
+      r.ImGui_SetNextItemWidth(ctx, -1)
+      do
+        -- Send slot's own name (parent group shown in col 3 routing)
+        local c2_text = gsend.name or ""
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), nav_row_hl and 0x2a4a6a55 or 0x1e1e1eFF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),    0x88FF88FF)
+        r.ImGui_InputText(ctx, "##gsrname"..gs_g.."_"..gs_s, c2_text, r.ImGui_InputTextFlags_ReadOnly())
+        r.ImGui_PopStyleColor(ctx, 2)
+      end
+      -- Col 3: routing label (read-only, full width, green for group/folder destinations)
+      r.ImGui_TableSetColumnIndex(ctx, 3)
+      do
+        local rt_str, rt_col
+        if not opt_sends_at_bottom then
+          -- Grp Top/Bot: sends sit inside the group folder, routing goes to parent group
+          local gname = groups[gs_g].name ~= "" and groups[gs_g].name or ("Grp "..gs_g)
+          rt_str = "→ " .. gname
+          rt_col = 0x88FF88FF   -- green: destination is a group
+        elseif opt_sends_routing == "to_groups" then
+          local gname = groups[gs_g].name ~= "" and groups[gs_g].name or ("Grp "..gs_g)
+          rt_str = "→ " .. gname
+          rt_col = 0x88FF88FF   -- green: destination is a group
+        elseif opt_sends_routing == "add_group" then
+          rt_str = "→ " .. (opt_sends_group_name ~= "" and opt_sends_group_name or "Group Sends")
+          rt_col = 0x88FF88FF   -- green: destination is a group folder
+        else
+          rt_str = "→ Master"
+          rt_col = 0x888888FF   -- grey: destination is master
+        end
+        r.ImGui_SetNextItemWidth(ctx, -1)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x1e1e1eFF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),    rt_col)
+        r.ImGui_InputText(ctx, "##gsrroute"..gs_g.."_"..gs_s, rt_str, r.ImGui_InputTextFlags_ReadOnly())
+        r.ImGui_PopStyleColor(ctx, 2)
+      end
+      -- Col 4: skip stereo
+      -- Col 5: pan
+      r.ImGui_TableSetColumnIndex(ctx, 5)
+      do local c,v = pan_field(_row_i, gsend.pan_str, "##gsrpan"..gs_g.."_"..gs_s)
+        if c then push_undo_debounced(); gsend.pan_str = v end end
+      -- Col 6: SC
+      r.ImGui_TableSetColumnIndex(ctx, 6)
+      sc_btn(gsend.sc_dests, "SC##scbtngsr"..gs_g.."_"..gs_s, function()
+        pending_sc_popup = { is_group=true, idx=gs_g, row_i=_row_i,
+          row_type="groupsend", send_idx=gs_s, multi=false,
+          targets={{is_group=true, idx=gs_g, row_type="groupsend", send_idx=gs_s}} }
+        sc_search_buf = ""; r.ImGui_OpenPopup(ctx, "##sc_popup")
+      end)
+      -- Send cols: active only for ancestor-group send slots
+      for ci, sc in ipairs(active_sc_cache) do
+        r.ImGui_TableSetColumnIndex(ctx, 6 + ci)
+        r.ImGui_SetNextItemWidth(ctx, -1)
+        local skey = sa_key(sc)
+        local cell_active = (sc.type ~= "bus") and is_group_descendant(gs_g, sc.g)
+        if not cell_active then
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x1e1e1eFF)
+          r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),    0x333333FF)
+          nav_maybe_focus(_row_i, 6 + ci)
+          r.ImGui_InputText(ctx, "##gsrsnd"..gs_g.."_"..gs_s.."_"..ci, "", r.ImGui_InputTextFlags_AutoSelectAll())
+          nav_check_arrows(_row_i, 6 + ci)
+          r.ImGui_PopStyleColor(ctx, 2)
+        else
+          local sval = gsend.folder_sends[skey] or ""
+          local svalid = sval == "" or parse_db(sval) ~= nil
+          if nav_state.current and nav_state.current.col == 6 + ci then
+            local bg = (nav_state.current.row_i == _row_i) and 0x2a4a6a55 or 0x2a4a6a22
+            r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_CellBg(), bg)
+          end
+          if not svalid then r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(), 0x6e1a1aFF) end
+          local gsr_pad = math.max(2, math.floor((45 - #sval * 7) / 2))
+          r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FramePadding(), gsr_pad, 3)
+          nav_maybe_focus(_row_i, 6 + ci)
+          local sc2, sv2 = r.ImGui_InputText(ctx, "##gsrsnd"..gs_g.."_"..gs_s.."_"..ci, sval, r.ImGui_InputTextFlags_AutoSelectAll())
+          nav_check_arrows(_row_i, 6 + ci)
+          r.ImGui_PopStyleVar(ctx)
+          if not svalid then r.ImGui_PopStyleColor(ctx) end
+          if sc2 then push_undo_debounced(); gsend.folder_sends[skey] = sv2 ~= "" and sv2 or nil end
+        end
+      end
+      -- Global send cols: all greyed
+      for gs = 1, num_gs do
+        r.ImGui_TableSetColumnIndex(ctx, 6 + num_send_cols + gs)
+        r.ImGui_SetNextItemWidth(ctx, -1)
+        nav_maybe_focus(_row_i, 6 + num_send_cols + gs)
+        r.ImGui_InputText(ctx, "##gsrgsnd"..gs_g.."_"..gs_s.."_"..gs, "", r.ImGui_InputTextFlags_AutoSelectAll())
+        nav_check_arrows(_row_i, 6 + num_send_cols + gs)
+      end
+      goto continue
+    end
+
+    -- ── Group send group header row (At Bot + add Group) ──────────────────────
+    if is_groupsendgroup_row then
+      local ggcolor = to_imgui_color(parent_color_packed, 255)
+      r.ImGui_TableNextRow(ctx)
+      local nav_row_hl2 = nav_state.current and nav_state.current.row_i == _row_i
+      if nav_row_hl2 then
+        r.ImGui_TableSetBgColor(ctx, r.ImGui_TableBgTarget_RowBg1(), 0x2a4a6a22)
+      end
+      -- Col 0: badge
+      r.ImGui_TableSetColumnIndex(ctx, 0)
+      do
+        local bx2, by2 = r.ImGui_GetCursorScreenPos(ctx)
+        local cx02 = bx2 + COL0_GAP
+        r.ImGui_SetCursorScreenPos(ctx, cx02, by2)
+        r.ImGui_SetNextItemWidth(ctx, col0_base)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(),        0x000000FF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), 0x111111FF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonActive(),  0x111111FF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),          0xFFFFFFFF)
+        r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Border(),        ggcolor)
+        r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FrameBorderSize(), 2)
+        r.ImGui_Button(ctx, "G##gsrgrphdr", col0_base, 0)
+        r.ImGui_PopStyleVar(ctx)
+        r.ImGui_PopStyleColor(ctx, 5)
+      end
+      -- Col 2: folder name (from opt_sends_folder_name or default)
+      r.ImGui_TableSetColumnIndex(ctx, 2)
+      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0x88FF88FF)
+      r.ImGui_Text(ctx, "Group Sends")
+      r.ImGui_PopStyleColor(ctx)
+      -- greyed send cols so nav_focus_req is consumed
+      for ci = 1, num_send_cols do
+        r.ImGui_TableSetColumnIndex(ctx, 6 + ci)
+        r.ImGui_SetNextItemWidth(ctx, -1)
+        nav_maybe_focus(_row_i, 6 + ci)
+        r.ImGui_InputText(ctx, "##gsrghsnd"..ci, "", r.ImGui_InputTextFlags_AutoSelectAll())
+        nav_check_arrows(_row_i, 6 + ci)
+      end
+      for gs = 1, num_gs do
+        r.ImGui_TableSetColumnIndex(ctx, 6 + num_send_cols + gs)
+        r.ImGui_SetNextItemWidth(ctx, -1)
+        nav_maybe_focus(_row_i, 6 + num_send_cols + gs)
+        r.ImGui_InputText(ctx, "##gsrghgsnd"..gs, "", r.ImGui_InputTextFlags_AutoSelectAll())
+        nav_check_arrows(_row_i, 6 + num_send_cols + gs)
+      end
+      goto continue
+    end
 
     -- ── Global send group header row (when opt_global_routing=="add_group") ──
     if is_globalgroup_row then
@@ -8421,6 +8711,9 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
         elseif psc.row_type == "globalgroup" then
           if not global_sends.gg_sc then global_sends.gg_sc = {} end
           sc_list = global_sends.gg_sc
+        elseif psc.row_type == "groupsend" then
+          local gs2 = groups[psc.idx] and groups[psc.idx].sends[psc.send_idx or 1]
+          if gs2 then if not gs2.sc_dests then gs2.sc_dests = {} end; sc_list = gs2.sc_dests end
         elseif psc.is_group then
           if not groups[psc.idx].sc_dests then groups[psc.idx].sc_dests = {} end
           sc_list = groups[psc.idx].sc_dests
@@ -8439,6 +8732,9 @@ local function draw_track_panel(ctx, active_sc, num_gs, avail_h, btn_row_h)
           src_name = gsnm and gsnm.name ~= "" and gsnm.name or ("GS "..psc.idx)
         elseif psc.row_type == "globalgroup" then
           src_name = opt_global_group_name ~= "" and opt_global_group_name or "Global Sends"
+        elseif psc.row_type == "groupsend" then
+          local gsnd2 = groups[psc.idx] and groups[psc.idx].sends[psc.send_idx or 1]
+          src_name = gsnd2 and gsnd2.name ~= "" and gsnd2.name or ("Grp "..psc.idx.." S"..(psc.send_idx or 1))
         elseif psc.is_group then
           src_name = groups[psc.idx] and groups[psc.idx].name or "Group"
         else
