@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<index version="1" name="vazupReaperScripts" commit="87a7b27137380e65900ec9eae0522edb60a04902">
+<index version="1" name="vazupReaperScripts" commit="1559699dbe729a0021ab1ae03caee8ded16c37e0">
   <category name="Audio Loudness Analyzer">
     <reapack name="Audio_Loudness_Analyzer.lua" type="script" desc="Audio Loudness Analyzer">
       <metadata>
@@ -102,7 +102,7 @@
 {\colortbl;\red255\green0\blue0;\red0\green0\blue255;}
 \widowctrl\hyphauto
 
-{\pard \ql \f0 \sa180 \li0 \fi0 \outlinelevel0 \b \fs36 ReaOrganize v3.27\par}
+{\pard \ql \f0 \sa180 \li0 \fi0 \outlinelevel0 \b \fs36 ReaOrganize v3.29\par}
 {\pard \ql \f0 \sa180 \li0 \fi0 ReaOrganize is a session organizer for REAPER. It lets you design your session's structure, defining groups, track send routing, FX chains, panning and colors \u8212- and then executes everything in one click via the RUN button. The core idea is that ReaOrganize works as a blueprint layer on top of your REAPER session. You define how your session should be structured in the script, and RUN builds it.\par}
 {\pard \ql \f0 \sa180 \li0 \fi0 Basic Workflow\par}
 {\pard \ql \f0 \sa0 \li360 \fi-360 1.\tx360\tab Open ReaOrganize from the REAPER Scripts menu.\par}
@@ -114,6 +114,11 @@
 {\pard \ql \f0 \sa180 \li0 \fi0 Requires: The ReaImGui extension (install via ReaPack: Extensions > ReaPack > Browse packages > search "ReaImGui").\par}
 {\pard \ql \f0 \sa180 \li0 \fi0 Lookup the provided manual pdf.\par}
 {\pard \ql \f0 \sa180 \li0 \fi0 \outlinelevel1 \b \fs32 Changelog\par}
+{\pard \ql \f0 \sa180 \li0 \fi0 \outlinelevel2 \b \fs28 v3.29\par}
+{\pard \ql \f0 \sa0 \li360 \fi-360 \bullet \tx360\tab Group Sends added to track list\par}
+{\pard \ql \f0 \sa0 \li360 \fi-360 \bullet \tx360\tab Group Send positions\par}
+{\pard \ql \f0 \sa0 \li360 \fi-360 \bullet \tx360\tab UI improvements\par}
+{\pard \ql \f0 \sa0 \li360 \fi-360 \bullet \tx360\tab UI fixes\sa180\par}
 {\pard \ql \f0 \sa180 \li0 \fi0 \outlinelevel2 \b \fs28 v3.27\par}
 {\pard \ql \f0 \sa0 \li360 \fi-360 \bullet \tx360\tab Busses and Global Sends in track panel\par}
 {\pard \ql \f0 \sa0 \li360 \fi-360 \bullet \tx360\tab Dynamic positioning in track panel\par}
@@ -214,6 +219,14 @@
 * Track panel selection overhaul]]></changelog>
         <source main="main">https://github.com/duplobaustein/vazupReaperScripts/raw/87a7b27137380e65900ec9eae0522edb60a04902/ReaOrganize/ReaOrganize.lua</source>
         <source file="ReaOrganize_Manual.pdf">https://github.com/duplobaustein/vazupReaperScripts/raw/87a7b27137380e65900ec9eae0522edb60a04902/ReaOrganize/ReaOrganize_Manual.pdf</source>
+      </version>
+      <version name="3.29" author="vazupReaperScripts" time="2026-07-22T11:52:24Z">
+        <changelog><![CDATA[* Group Sends added to track list
+* Group Send positions
+* UI improvements
+* UI fixes]]></changelog>
+        <source main="main">https://github.com/duplobaustein/vazupReaperScripts/raw/1559699dbe729a0021ab1ae03caee8ded16c37e0/ReaOrganize/ReaOrganize.lua</source>
+        <source file="ReaOrganize_Manual.pdf">https://github.com/duplobaustein/vazupReaperScripts/raw/1559699dbe729a0021ab1ae03caee8ded16c37e0/ReaOrganize/ReaOrganize_Manual.pdf</source>
       </version>
     </reapack>
   </category>
