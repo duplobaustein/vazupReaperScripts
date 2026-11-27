@@ -1,8 +1,10 @@
 -- @description PeakSneaker - Clip gain peak line
 -- @author vazupReaperScripts
--- @version 1.0
+-- @version 1.1
 -- @changelog
---   Initial release
+--   + Option: auto-analyze all items in the background (line is instant on first touch)
+--   + Settings is now a window (ReaImGui) that stays open: color pickers,
+--     sliders, live preview on the selected item, analysis progress
 -- @provides
 --   [main] PeakSneaker.lua
 --   [main] PeakSneaker_Settings.lua
@@ -14,12 +16,14 @@
 --   track. The line disappears shortly after you stop adjusting.
 --
 --   - PeakSneaker: run once to start, run again (or use a toolbar toggle) to stop
---   - PeakSneaker_Settings: popup menu for line color, clip color (> 0 dBFS),
+--   - PeakSneaker_Settings: settings window for line color, clip color (> 0 dBFS),
 --     opacity, thickness, hold time, keep while mouse held, line span
---     (track / item), dBFS label, mirror line, per-channel lines.
---     Changes apply live with a short preview on the selected item.
+--     (track / item), dBFS label, mirror line, per-channel lines,
+--     auto-analyze all items in the background.
+--     Changes apply live, with a preview on the selected item.
 --
---   Requires js_ReaScriptAPI and the SWS Extension.
+--   Requires js_ReaScriptAPI and the SWS Extension; the settings window
+--   requires ReaImGui.
 
 local r = reaper
 local EXT = "vazup_PeakSneaker"
@@ -45,6 +49,7 @@ local DEFAULTS = {
   label     = 0,          -- show dBFS label
   mirror    = 0,          -- also draw negative-side line
   perchan   = 1,          -- one line per displayed channel lane
+  autoanalyze = 0,        -- analyze all items in the background
 }
 local S = {}
 
@@ -76,7 +81,7 @@ r.JS_LICE_SetFontColor(liceFont, 0xFFFFFFFF)
 
 local volCache  = {}   -- item -> "itemvol|takevol"
 local target    = nil  -- item currently being clip-gained
-local peakCache = { key = nil, raw = nil }
+local peakCache = {}   -- take -> { key = peakKey, raw = linear peak at item vol 1.0 }
 
 local abs, floor, min, max = math.abs, math.floor, math.min, math.max
 
@@ -109,32 +114,102 @@ local function findChangedItem()
   return changed
 end
 
--- Peak normalized to item volume = 1.0 (linear). NF_GetMediaItemMaxPeak is
--- post item gain, so item volume is divided out; the scan only reruns when
--- something other than clip gain changes.
-local function getRawPeak(item, take)
-  local src = r.GetMediaItemTake_Source(take)
-  local key = table.concat({
-    tostring(take), tostring(src),
+-- Everything except clip gain that changes the item's peak.
+local function peakKey(item, take)
+  return table.concat({
+    tostring(r.GetMediaItemTake_Source(take)),
     r.GetMediaItemTakeInfo_Value(take, "D_STARTOFFS"),
     r.GetMediaItemTakeInfo_Value(take, "D_PLAYRATE"),
     r.GetMediaItemTakeInfo_Value(take, "D_VOL"),
     r.GetMediaItemTakeInfo_Value(take, "I_CHANMODE"),
     r.GetMediaItemInfo_Value(item, "D_LENGTH"),
   }, "|")
+end
 
-  if key ~= peakCache.key or not peakCache.raw then
-    local iv = abs(r.GetMediaItemInfo_Value(item, "D_VOL"))
-    if iv < 1e-9 then return nil end
-    local db = r.NF_GetMediaItemMaxPeak(item)
-    if not db or db < -140 then
-      peakCache.raw = 0
-    else
-      peakCache.raw = (10 ^ (db / 20)) / iv
-    end
-    peakCache.key = key
+local function isCached(item, take)
+  local c = peakCache[take]
+  return c ~= nil and c.key == peakKey(item, take)
+end
+
+-- Peak normalized to item volume = 1.0 (linear), cached per take.
+-- NF_GetMediaItemMaxPeak is post item gain, so item volume is divided out;
+-- the scan only reruns when something other than clip gain changes.
+local function getRawPeak(item, take)
+  local key = peakKey(item, take)
+  local c = peakCache[take]
+  if c and c.key == key then return c.raw end
+
+  local iv = abs(r.GetMediaItemInfo_Value(item, "D_VOL"))
+  if iv < 1e-9 then return nil end -- item at -inf, can't derive
+  local db = r.NF_GetMediaItemMaxPeak(item)
+  local raw = (not db or db < -140) and 0 or (10 ^ (db / 20)) / iv
+  peakCache[take] = { key = key, raw = raw }
+  return raw
+end
+
+---------------------------------------------------------- auto-analyze
+-- Walks through all items in small time slices and fills the peak cache,
+-- so the line is instant on first touch. After a full pass with nothing
+-- new to analyze, it sleeps until the project changes.
+local SCAN_BUDGET   = 0.004 -- s of work per defer cycle
+local scanIdx       = 0
+local scanDirty     = true
+local scanWorked    = false
+local lastStateCnt  = -1
+local lastStatusPub = 0
+
+local function prunePeakCache()
+  for take in pairs(peakCache) do
+    if not r.ValidatePtr2(0, take, "MediaItem_Take*") then peakCache[take] = nil end
   end
-  return peakCache.raw
+end
+
+local function analyzableTake(item)
+  local take = r.GetActiveTake(item)
+  if take and not r.TakeIsMIDI(take) and r.GetMediaItemTake_Source(take) then
+    return take
+  end
+end
+
+local function publishStatus(now)
+  if now - lastStatusPub < 0.5 then return end
+  lastStatusPub = now
+  if S.autoanalyze ~= 1 then r.SetExtState(EXT, "status", "", false) return end
+  local total, done = 0, 0
+  for i = 0, r.CountMediaItems(0) - 1 do
+    local it = r.GetMediaItem(0, i)
+    local take = analyzableTake(it)
+    if take then
+      total = total + 1
+      if isCached(it, take) then done = done + 1 end
+    end
+  end
+  r.SetExtState(EXT, "status", string.format("%d / %d items analyzed", done, total), false)
+end
+
+local function backgroundAnalyze(now)
+  local cnt = r.GetProjectStateChangeCount(0)
+  if cnt ~= lastStateCnt then lastStateCnt, scanDirty = cnt, true end
+  if not scanDirty then return end
+
+  local n = r.CountMediaItems(0)
+  local t0 = r.time_precise()
+  while r.time_precise() - t0 < SCAN_BUDGET do
+    if scanIdx >= n then
+      scanIdx = 0
+      prunePeakCache()
+      if not scanWorked then scanDirty = false end -- full clean pass: sleep
+      scanWorked = false
+      break
+    end
+    local it = r.GetMediaItem(0, scanIdx)
+    scanIdx = scanIdx + 1
+    local take = it and analyzableTake(it)
+    if take and not isCached(it, take) then
+      getRawPeak(it, take)
+      scanWorked = true
+    end
+  end
 end
 
 local function displayLanes(take)
@@ -246,7 +321,7 @@ local lastSettingsLoad = 0
 local function loop()
   local now = r.time_precise()
 
-  if now - lastSettingsLoad > 0.25 then
+  if now - lastSettingsLoad > 0.1 then
     loadSettings()
     lastSettingsLoad = now
   end
@@ -278,6 +353,11 @@ local function loop()
   end
 
   if active then draw(target) else unlink() end
+
+  -- background analysis, paused while you're dragging
+  if S.autoanalyze == 1 and not dragActive then backgroundAnalyze(now) end
+  publishStatus(now)
+
   r.defer(loop)
 end
 
@@ -287,6 +367,7 @@ r.RefreshToolbar2(sec, cmd)
 
 r.atexit(function()
   unlink()
+  r.SetExtState(EXT, "status", "", false)
   r.JS_LICE_DestroyBitmap(bm)
   r.JS_LICE_DestroyFont(liceFont)
   r.JS_GDI_DeleteObject(gdiFont)
