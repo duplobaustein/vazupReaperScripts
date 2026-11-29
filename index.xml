@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<index version="1" name="vazupReaperScripts" commit="21db7d728bbc9d0b200b5ed59ade4ebce3ef29f7">
+<index version="1" name="vazupReaperScripts" commit="d7aa43e24356c4a72af7977de24fee7a4987618f">
   <category name="Audio Loudness Analyzer">
     <reapack name="Audio_Loudness_Analyzer.lua" type="script" desc="Audio Loudness Analyzer">
       <metadata>
@@ -41,7 +41,7 @@
 {\colortbl;\red255\green0\blue0;\red0\green0\blue255;}
 \widowctrl\hyphauto
 
-{\pard \ql \f0 \sa180 \li0 \fi0 Creates named markers or regions from MIDI Program Change events. Map bank/program combinations to custom names, store up to 8 presets, and apply to the whole session or the current time selection. Export and import presets as CSV files for easy sharing.\par}
+{\pard \ql \f0 \sa180 \li0 \fi0 Creates named markers or regions from MIDI Program Change events. Map bank/program combinations to custom names, store up to 8 presets, and apply to the whole session or the current time selection. Optionally sets a tempo (BPM) per Program Change, written to the master tempo lane at the position of each created marker/region. Export and import presets as CSV files for easy sharing.\par}
 }
 ]]></description>
       </metadata>
@@ -56,6 +56,12 @@
       <version name="1.2" author="vazupReaperScripts" time="2026-04-20T18:07:15Z">
         <changelog><![CDATA[Added Export CSV, preset save/load safety prompts, fixed selection behaviour.]]></changelog>
         <source main="main">https://github.com/duplobaustein/vazupReaperScripts/raw/26040d2043c2fce3b99341e9dab3e55152eac3b2/MIDI%20PCs%20to%20Markers/MIDI_PCs_to_Markers.lua</source>
+      </version>
+      <version name="1.3" author="vazupReaperScripts" time="2026-11-29T11:12:31Z">
+        <changelog><![CDATA[Added per-row tempo (BPM): Run inserts tempo markers on the master tempo lane.
+Added a confirmation popup whenever a tempo is set (warns that beat-dependent content will move).
+Added a "no MIDI item selected" prompt on Run.]]></changelog>
+        <source main="main">https://github.com/duplobaustein/vazupReaperScripts/raw/d7aa43e24356c4a72af7977de24fee7a4987618f/MIDI%20PCs%20to%20Markers/MIDI_PCs_to_Markers.lua</source>
       </version>
     </reapack>
   </category>
