@@ -1,6 +1,6 @@
 -- @description MIDI Program Change Marker/Region Creator
 -- @author vazupReaperScripts
--- @version 1.2
+-- @version 1.3
 -- @repository https://github.com/duplobaustein/vazupReaperScripts
 -- @provides
 --   [main] MIDI_PCs_to_Markers.lua
@@ -8,9 +8,13 @@
 --   Creates named markers or regions from MIDI Program Change events.
 --   Map bank/program combinations to custom names, store up to 8 presets,
 --   and apply to the whole session or the current time selection.
+--   Optionally sets a tempo (BPM) per Program Change, written to the
+--   master tempo lane at the position of each created marker/region.
 --   Export and import presets as CSV files for easy sharing.
 -- @changelog
---   Added Export CSV, preset save/load safety prompts, fixed selection behaviour.
+--   Added per-row tempo (BPM): Run inserts tempo markers on the master tempo lane.
+--   Added a confirmation popup whenever a tempo is set (warns that beat-dependent content will move).
+--   Added a "no MIDI item selected" prompt on Run.
 
 local ctx = reaper.ImGui_CreateContext("Program Change Naming")
 
@@ -38,13 +42,22 @@ local redoStack       = {}
 local TYPE_OPTIONS    = {"Marker", "Region"}
 local exportCSVModal  = false
 local presetModal     = nil  -- {action="save"|"load", slot=n}
+local infoModal       = nil  -- {title=..., msg=...}
+local tempoModal      = nil  -- {items=...}
 
 ------------------------------------------------------------
 -- Entry constructor
 ------------------------------------------------------------
 
+-- Tempo is kept as a string (digits and dot only) so typing "120." works;
+-- empty = no tempo change for this row.
+local function cleanTempo(v)
+    local s = tostring(v or ""):gsub("[^%d%.]", "")
+    return s
+end
+
 local function newEntry()
-    return {bank=0, program=0, name="", outtype="Marker", lane=0}
+    return {bank=0, program=0, name="", outtype="Marker", lane=0, tempo=""}
 end
 
 ------------------------------------------------------------
@@ -69,7 +82,8 @@ local function deepCopy(tbl)
     for _, e in ipairs(tbl) do
         table.insert(c, {
             bank=e.bank, program=e.program, name=e.name,
-            outtype=e.outtype or "Marker", lane=e.lane or 0
+            outtype=e.outtype or "Marker", lane=e.lane or 0,
+            tempo=e.tempo or ""
         })
     end
     return c
@@ -103,7 +117,7 @@ local function serializeTable(tbl)
     local s = ""
     for _, e in ipairs(tbl) do
         local t = (e.outtype == "Region") and "R" or "M"
-        s = s..e.bank..","..e.program..","..e.name:gsub("[|,]"," ")..","..t..","..(e.lane or 0).."|"
+        s = s..e.bank..","..e.program..","..e.name:gsub("[|,]"," ")..","..t..","..(e.lane or 0)..","..cleanTempo(e.tempo).."|"
     end
     return s
 end
@@ -121,7 +135,8 @@ local function deserializeTable(str)
             table.insert(t, {
                 bank=bank, program=prog, name=parts[3] or "",
                 outtype=(parts[4]=="R") and "Region" or "Marker",
-                lane=tonumber(parts[5]) or 0
+                lane=tonumber(parts[5]) or 0,
+                tempo=cleanTempo(parts[6])
             })
         end
     end
@@ -189,7 +204,7 @@ end
 local function ExportPresets()
     local lines = {
         "# MIDI PC to Markers - Preset Export",
-        "# slot,preset_name,bank,program,entry_name,type,lane"
+        "# slot,preset_name,bank,program,entry_name,type,lane,tempo"
     }
     for slot = 1, 8 do
         local data     = reaper.GetExtState(EXT_SECTION, "Slot"..slot)
@@ -199,10 +214,10 @@ local function ExportPresets()
             for _, e in ipairs(deserializeTable(data)) do
                 local t = (e.outtype == "Region") and "R" or "M"
                 table.insert(lines,
-                    slot..","..slotName:gsub(",", " ")..","..e.bank..","..e.program..","..e.name:gsub(",", " ")..","..t..","..(e.lane or 0))
+                    slot..","..slotName:gsub(",", " ")..","..e.bank..","..e.program..","..e.name:gsub(",", " ")..","..t..","..(e.lane or 0)..","..cleanTempo(e.tempo))
             end
         else
-            table.insert(lines, slot..","..slotName:gsub(",", " ")..",,,,M,0")
+            table.insert(lines, slot..","..slotName:gsub(",", " ")..",,,,M,0,")
         end
     end
     local csv  = table.concat(lines, "\n")
@@ -246,7 +261,8 @@ local function ImportPresets()
                         program=tonumber(parts[4]) or 0,
                         name=parts[5] or "",
                         outtype=(parts[6]=="R") and "Region" or "Marker",
-                        lane=tonumber(parts[7]) or 0
+                        lane=tonumber(parts[7]) or 0,
+                        tempo=cleanTempo(parts[8])
                     })
                 end
             end
@@ -310,7 +326,7 @@ local function ScanItem()
             if added == 0 then pushUndo() end
             table.insert(programEntries, {
                 bank=ev.bank, program=ev.program,
-                name="", outtype="Marker", lane=0
+                name="", outtype="Marker", lane=0, tempo=""
             })
             added = added + 1
         end
@@ -321,16 +337,27 @@ end
 -- Run
 ------------------------------------------------------------
 
-local function Run()
-    local items = {}
-    for i = 0, reaper.CountSelectedMediaItems(0) - 1 do
-        local item = reaper.GetSelectedMediaItem(0, i)
-        local take = reaper.GetActiveTake(item)
-        if take and reaper.TakeIsMIDI(take) then
-            table.insert(items, {item=item, take=take})
+-- Returns a usable BPM (clamped to REAPER's 2..960 range) or nil if empty/invalid
+local function ParseTempo(v)
+    local n = tonumber(v)
+    if not n or n <= 0 then return nil end
+    return math.max(2, math.min(960, n))
+end
+
+-- Insert a tempo marker at `time` (project time), or update the one already there
+local function SetTempoAt(time, bpm)
+    for i = 0, reaper.CountTempoTimeSigMarkers(0) - 1 do
+        local ok, t, _, _, _, num, den, lin = reaper.GetTempoTimeSigMarker(0, i)
+        if ok and math.abs(t - time) < 0.0005 then
+            reaper.SetTempoTimeSigMarker(0, i, t, -1, -1, bpm, num, den, lin)
+            return
         end
     end
-    if #items == 0 then return end
+    -- num/den = 0 keeps the previous time signature
+    reaper.SetTempoTimeSigMarker(0, -1, time, -1, -1, bpm, 0, 0, false)
+end
+
+local function Run(items)
     local selStart, selEnd =
         reaper.GetSet_LoopTimeRange(false, false, 0, 0, false)
     local useTS = (scopeIndex == 1) and (selEnd > selStart)
@@ -349,7 +376,8 @@ local function Run()
                     if inScope then
                         table.insert(named, {
                             time=ev.time, name=entry.name,
-                            outtype=entry.outtype or "Marker"
+                            outtype=entry.outtype or "Marker",
+                            tempo=ParseTempo(entry.tempo)
                         })
                     end
                     break
@@ -364,9 +392,40 @@ local function Run()
                 reaper.AddProjectMarker2(0, true, nev.time, endTime,
                     nev.name, -1, 0)
             end
+            -- Tempo stays in effect until the next PC that defines one
+            if nev.tempo then SetTempoAt(nev.time, nev.tempo) end
         end
     end
+    reaper.UpdateTimeline()
     reaper.Undo_EndBlock("MIDI PC: Create Markers/Regions", -1)
+end
+
+-- Entry point from the Run button: validates the selection and, whenever
+-- at least one row has a BPM set, asks for confirmation before writing tempo.
+local function RequestRun()
+    local items = {}
+    for i = 0, reaper.CountSelectedMediaItems(0) - 1 do
+        local item = reaper.GetSelectedMediaItem(0, i)
+        local take = reaper.GetActiveTake(item)
+        if take and reaper.TakeIsMIDI(take) then
+            table.insert(items, {item=item, take=take})
+        end
+    end
+    if #items == 0 then
+        infoModal = {title="No MIDI item", msg="No MIDI item is selected."}
+        return
+    end
+
+    local usesTempo = false
+    for _, e in ipairs(programEntries) do
+        if ParseTempo(e.tempo) then usesTempo = true; break end
+    end
+    if usesTempo then
+        tempoModal = {items=items}
+        return
+    end
+
+    Run(items)
 end
 
 ------------------------------------------------------------
@@ -544,6 +603,25 @@ function DrawGUI()
             reaper.ImGui_PopItemWidth(ctx)
             reaper.ImGui_SameLine(ctx)
 
+            -- Tempo (BPM): empty = no tempo change. CTRL applies to all selected rows.
+            reaper.ImGui_Text(ctx, "BPM"); reaper.ImGui_SameLine(ctx)
+            reaper.ImGui_PushItemWidth(ctx, 55)
+            local tempoStr = entry.tempo or ""
+            local tch
+            tch, tempoStr = reaper.ImGui_InputText(ctx, "##tempo", tempoStr,
+                reaper.ImGui_InputTextFlags_CharsDecimal())
+            if ctrl and reaper.ImGui_IsItemActivated(ctx) then pushUndo() end
+            if tch then
+                entry.tempo = tempoStr
+                if ctrl then
+                    for j, e in ipairs(programEntries) do
+                        if selected[j] then e.tempo = tempoStr end
+                    end
+                end
+            end
+            reaper.ImGui_PopItemWidth(ctx)
+            reaper.ImGui_SameLine(ctx)
+
             -- Delete button: CTRL+X deletes all selected, plain X deletes this row
             if reaper.ImGui_Button(ctx, "X") then
                 if ctrl then
@@ -704,10 +782,54 @@ function DrawGUI()
             end
         end
 
+        -- Info modal (e.g. no MIDI item selected)
+        if infoModal and not reaper.ImGui_IsPopupOpen(ctx, infoModal.title) then
+            reaper.ImGui_OpenPopup(ctx, infoModal.title)
+        end
+        if infoModal then
+            local flags = reaper.ImGui_WindowFlags_AlwaysAutoResize()
+            if reaper.ImGui_BeginPopupModal(ctx, infoModal.title, nil, flags) then
+                reaper.ImGui_Text(ctx, infoModal.msg)
+                reaper.ImGui_Separator(ctx)
+                if reaper.ImGui_Button(ctx, "OK") then
+                    reaper.ImGui_CloseCurrentPopup(ctx)
+                    infoModal = nil
+                end
+                reaper.ImGui_EndPopup(ctx)
+            end
+        end
+
+        -- Tempo confirmation (shown on every Run where at least one BPM is set)
+        if tempoModal and not reaper.ImGui_IsPopupOpen(ctx, "Tempo change") then
+            reaper.ImGui_OpenPopup(ctx, "Tempo change")
+        end
+        if tempoModal then
+            local flags = reaper.ImGui_WindowFlags_AlwaysAutoResize()
+            if reaper.ImGui_BeginPopupModal(ctx, "Tempo change", nil, flags) then
+                reaper.ImGui_Text(ctx, "Tempo markers will be written to the master tempo lane.")
+                reaper.ImGui_Text(ctx, "Any beat-dependent item or content in this session")
+                reaper.ImGui_Text(ctx, "(beat-based items, markers, regions, envelopes) will move")
+                reaper.ImGui_Text(ctx, "with the tempo change. Time-based content stays in place.")
+                reaper.ImGui_Separator(ctx)
+                if reaper.ImGui_Button(ctx, "Continue") then
+                    local items = tempoModal.items
+                    reaper.ImGui_CloseCurrentPopup(ctx)
+                    tempoModal = nil
+                    Run(items)
+                end
+                reaper.ImGui_SameLine(ctx)
+                if reaper.ImGui_Button(ctx, "Cancel") then
+                    reaper.ImGui_CloseCurrentPopup(ctx)
+                    tempoModal = nil
+                end
+                reaper.ImGui_EndPopup(ctx)
+            end
+        end
+
         reaper.ImGui_Separator(ctx)
 
         -- Run + Scope + Undo + Redo on one line
-        if reaper.ImGui_Button(ctx, "Run") then Run() end
+        if reaper.ImGui_Button(ctx, "Run") then RequestRun() end
         reaper.ImGui_SameLine(ctx)
         reaper.ImGui_Text(ctx, "Scope:"); reaper.ImGui_SameLine(ctx)
         reaper.ImGui_PushItemWidth(ctx, 140)
